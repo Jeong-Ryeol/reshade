@@ -439,6 +439,13 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	config.get("OVERLAY", "SherbetAdInterval", _sherbet_ad_interval);
 	config.get("OVERLAY", "SherbetAdSecs", _sherbet_ad_secs);
 	config.get("OVERLAY", "SherbetAdText", _sherbet_ad_text);
+	config.get("OVERLAY", "SherbetAfkOn", _sherbet_afk_on);
+	config.get("OVERLAY", "SherbetAfkMinutes", _sherbet_afk_minutes);
+	config.get("OVERLAY", "SherbetAdShow", _sherbet_ad_show);
+	config.get("OVERLAY", "SherbetAfkShow", _sherbet_afk_show);
+	config.get("OVERLAY", "SherbetTimerPos", _sherbet_timer_pos);
+	_sherbet_timer_pos[0] = ImClamp(_sherbet_timer_pos[0], 0.0f, 1.0f);
+	_sherbet_timer_pos[1] = ImClamp(_sherbet_timer_pos[1], 0.0f, 1.0f);
 	config.get("OVERLAY", "SherbetSettingsSeg", _sherbet_settings_seg);
 	if (_sherbet_settings_seg < 0 || _sherbet_settings_seg > 3)
 		_sherbet_settings_seg = 0;
@@ -496,6 +503,7 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	sherbet::alarm::clamp_time(_sherbet_alarm_hour, _sherbet_alarm_min);
 	// 광고알리미 간격이 0 이면 매 프레임 울린다 — 여기서 자른다(판정 쪽에서도 한 번 더 자른다).
 	_sherbet_ad_interval = sherbet::adalarm::clamp_interval(_sherbet_ad_interval);
+	_sherbet_afk_minutes = sherbet::afk::clamp_minutes(_sherbet_afk_minutes);
 	config.get("OVERLAY", "SherbetSprayScale", _sherbet_spray_scale);
 	config.get("OVERLAY", "SherbetSprayGapMs", _sherbet_spray_gap_ms);
 	// 손으로 고친 ini 방어 — 배율 0 이면 궤적이 한 점으로 뭉치고, 간격이 0 이면 매 프레임
@@ -729,6 +737,11 @@ void reshade::runtime::save_config_gui(ini_file &config) const
 	config.set("OVERLAY", "SherbetAdInterval", _sherbet_ad_interval);
 	config.set("OVERLAY", "SherbetAdSecs", _sherbet_ad_secs);
 	config.set("OVERLAY", "SherbetAdText", _sherbet_ad_text);
+	config.set("OVERLAY", "SherbetAfkOn", _sherbet_afk_on);
+	config.set("OVERLAY", "SherbetAfkMinutes", _sherbet_afk_minutes);
+	config.set("OVERLAY", "SherbetAdShow", _sherbet_ad_show);
+	config.set("OVERLAY", "SherbetAfkShow", _sherbet_afk_show);
+	config.set("OVERLAY", "SherbetTimerPos", _sherbet_timer_pos);
 	config.set("OVERLAY", "SherbetSettingsSeg", _sherbet_settings_seg);
 	config.set("OVERLAY", "SherbetMagOn", _sherbet_mag_on);
 	config.set("OVERLAY", "SherbetMagZoom", _sherbet_mag_zoom);
@@ -1453,6 +1466,8 @@ void reshade::runtime::draw_gui()
 		&& !_sherbet_alarm_on
 		// SHERBET: 광고알리미도 같은 이유 — 울려야 하는 순간은 오버레이가 닫힌 게임 중이다.
 		&& !_sherbet_ad_on
+		// SHERBET: 자리비움 알리미도 같다 — 가만히 있은 시간은 오버레이가 닫힌 게임 중에 흐른다.
+		&& !_sherbet_afk_on
 		// SHERBET: 한글/영문 표시도 게임 중에 보이는 것이 목적이다(유료 — 잠겨 있으면 면제 안 함, 비용 0).
 		&& !(_sherbet_ime_on && _sherbet_ime_show && sherbet_feature_unlocked("imefix"))
 		// SHERBET: HUD 돋보기도 오버레이가 닫힌 채로 그려야 한다 — 게임하면서 보는 것이 목적이다.
@@ -1787,6 +1802,9 @@ void reshade::runtime::draw_gui()
 			_sherbet_spray_fade = ImMax(0.0f, _sherbet_spray_fade - imgui_io.DeltaTime);
 	}
 
+	// 위쪽 알림 상자(일일 알림·광고알리미)의 아래 끝. 자리비움 경고가 그 밑에 놓인다.
+	float sherbet_alarm_bottom = 0.0f;
+
 	// SHERBET: 일일 알림 — 정한 시각이 되면 몇 초만 떴다 사라진다. 상시 표시가 아니다.
 	// (평소에는 remaining 이 0 이라 아무것도 그리지 않는다.)
 	// 시각 조회는 1초에 한 번이면 충분하다(분 단위 판정). 매 프레임 localtime 을 부르지 않는다.
@@ -1819,6 +1837,7 @@ void reshade::runtime::draw_gui()
 			sherbet::with_alpha(al_t.panel, static_cast<int>(220 * al_a)), 14.0f);
 		al->AddText(_sherbet_title_font, al_sz, al_p,
 			sherbet::with_alpha(al_t.text, static_cast<int>(255 * al_a)), al_text);
+		sherbet_alarm_bottom = al_p.y + al_ts.y + al_pad * 0.5f;
 	}
 
 	// SHERBET: 광고알리미 — 정한 간격마다 몇 초 떴다 사라진다. 일일 알림과 같은 모양·자리.
@@ -1855,6 +1874,128 @@ void reshade::runtime::draw_gui()
 			sherbet::with_alpha(ad_t.panel, static_cast<int>(220 * ad_a)), ad_sz * 0.4f);
 		ad->AddText(_sherbet_title_font, ad_sz, ad_p,
 			sherbet::with_alpha(ad_t.text, static_cast<int>(255 * ad_a)), ad_text.c_str(), nullptr, ad_wrap);
+		sherbet_alarm_bottom = ad_p.y + ad_ts.y + ad_pad * 0.5f;
+	}
+
+	// SHERBET: 자리비움 알리미 — 이동 키(W·A·S·D)를 안 누른 채 정한 시간이 지나면 뜨고, **움직일 때까지** 떠 있다.
+	// 리쉐이드가 키보드를 막고 있는 동안(메뉴 입력칸에 글을 치는 중) 누른 키는 게임에 안 가므로 세지 않는다.
+	// 판정은 double 비교 몇 번이라 매 프레임 돌려도 된다. 꺼져 있으면 세던 것을 지우고 끝난다.
+	sherbet::afk::update(_sherbet_afk,
+		std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+		_sherbet_afk_minutes, _sherbet_afk_on,
+		_input != nullptr && !_input->is_blocking_keyboard_input() &&
+		(_input->is_key_down('W') || _input->is_key_down('A') || _input->is_key_down('S') || _input->is_key_down('D')));
+	if (sherbet::alarm::tick_visible(_sherbet_afk.show, imgui_io.DeltaTime))
+	{
+		static const char *const kAfkText = ICON_FK_HOURGLASS_HALF "  "
+			"\xEC\x9E\x90\xEB\xA6\xAC\xEB\xB9\x84\xEC\x9B\x80 \xEA\xB2\xBD\xEA\xB3\xA0! \xEC\x9B\x80\xEC\xA7\x81\xEC\x97\xAC \xEC\xA3\xBC\xEC\x84\xB8\xEC\x9A\x94"; // "자리비움 경고! 움직여 주세요"
+		const float afk_a = sherbet::alarm::fade_alpha(_sherbet_afk.show);
+		const sherbet::theme &afk_t = sherbet::active_theme();
+		const ImGuiViewport *const afk_vp = ImGui::GetMainViewport();
+		ImDrawList *const afk = ImGui::GetForegroundDrawList();
+		// 광고알리미와 같은 크기 — 딴 데를 보다가도 눈에 들어와야 한다. 상수 배율이라 매 프레임 다시 굽지 않는다.
+		const float afk_sz = _imgui_context->Style.FontSizeBase * 6.0f;
+		const float afk_wrap = afk_vp->Size.x * 0.7f;
+		const ImVec2 afk_ts = _sherbet_title_font->CalcTextSizeA(afk_sz, FLT_MAX, afk_wrap, kAfkText);
+		const float afk_pad = afk_sz * 0.5f;
+		// 일일 알림·광고알리미와 같은 자리. 그쪽이 떠 있으면 그 상자 아래로 내려 겹치지 않게 한다.
+		const ImVec2 afk_p(afk_vp->Pos.x + (afk_vp->Size.x - afk_ts.x) * 0.5f,
+			ImMax(afk_vp->Pos.y + afk_vp->Size.y * 0.12f, sherbet_alarm_bottom + 12.0f + afk_pad * 0.5f));
+		afk->AddRectFilled(ImVec2(afk_p.x - afk_pad, afk_p.y - afk_pad * 0.5f),
+			ImVec2(afk_p.x + afk_ts.x + afk_pad, afk_p.y + afk_ts.y + afk_pad * 0.5f),
+			sherbet::with_alpha(afk_t.panel, static_cast<int>(220 * afk_a)), afk_sz * 0.4f);
+		afk->AddText(_sherbet_title_font, afk_sz, afk_p,
+			sherbet::with_alpha(afk_t.text, static_cast<int>(255 * afk_a)), kAfkText, nullptr, afk_wrap);
+	}
+
+	// SHERBET: 남은 시간 표시 — 자리비움 경고·다음 광고 알림까지 남은 시간을 작은 알약으로 계속 보여 준다.
+	// 메뉴의 카드 머리줄에만 있던 숫자를 게임 중에도 보이게 한 것이다(사용자 요청). 켜진 것만 한 줄에 나란히 놓는다.
+	{
+		const double tm_now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		const int tm_left[2] = {
+			_sherbet_afk_on && _sherbet_afk_show ? sherbet::afk::seconds_left(_sherbet_afk, tm_now, _sherbet_afk_minutes) : -1,
+			_sherbet_ad_on && _sherbet_ad_show ? sherbet::adalarm::seconds_left(_sherbet_ad, tm_now) : -1 };
+		if (tm_left[0] >= 0 || tm_left[1] >= 0)
+		{
+			static const char *const kTmIcon[2] = { ICON_FK_HOURGLASS_HALF, ICON_FK_BULLHORN };
+			const sherbet::theme &tm_t = sherbet::active_theme();
+			const ImGuiViewport *const tm_vp = ImGui::GetMainViewport();
+			ImFont *const tm_font = ImGui::GetFont();
+			const float tm_sz = _imgui_context->Style.FontSizeBase * 1.5f; // 상수 배율 — 동적 아틀라스 재굽기 방지
+			const float tm_gap = tm_sz * 0.9f, tm_px = tm_sz * 0.7f, tm_py = tm_sz * 0.3f;
+			// 칸 폭은 숫자를 전부 0 으로 놓고 잰다 — 1초마다 글자 폭이 달라져 알약이 출렁이지 않게.
+			char tm_text[2][32] = {};
+			float tm_seg[2] = {}, tm_w = tm_px * 2.0f, tm_th = 0.0f;
+			for (int i = 0; i < 2; ++i)
+			{
+				if (tm_left[i] < 0)
+					continue;
+				char tm_meas[32];
+				std::snprintf(tm_text[i], sizeof(tm_text[i]), "%s %d:%02d", kTmIcon[i], tm_left[i] / 60, tm_left[i] % 60);
+				std::snprintf(tm_meas, sizeof(tm_meas), "%s %s:00", kTmIcon[i], tm_left[i] >= 6000 ? "000" : tm_left[i] >= 600 ? "00" : "0");
+				const ImVec2 tm_ts = tm_font->CalcTextSizeA(tm_sz, FLT_MAX, 0.0f, tm_meas);
+				tm_seg[i] = tm_ts.x;
+				tm_th = ImMax(tm_th, tm_ts.y);
+				tm_w += tm_ts.x;
+			}
+			if (tm_left[0] >= 0 && tm_left[1] >= 0)
+				tm_w += tm_gap;
+			const float tm_h = tm_th + tm_py * 2.0f;
+
+			// 위치 — 한글/영문 표시와 같은 규칙: 화면 비율로 저장하고, **끌고 있을 때만** 창에서 읽어 저장한다.
+			ImGuiWindow *const tm_win = ImGui::FindWindowByName("##sherbet_timers");
+			const bool tm_drag = _show_overlay && tm_win != nullptr && _imgui_context->MovingWindow == tm_win;
+			const float tm_room_x = ImMax(0.0f, tm_vp->Size.x - tm_w), tm_room_y = ImMax(0.0f, tm_vp->Size.y - tm_h);
+			if (!tm_drag)
+				ImGui::SetNextWindowPos(ImVec2(tm_vp->Pos.x + _sherbet_timer_pos[0] * tm_room_x, tm_vp->Pos.y + _sherbet_timer_pos[1] * tm_room_y));
+			ImGui::SetNextWindowSize(ImVec2(tm_w, tm_h));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+			ImGuiWindowFlags tm_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings |
+				ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground;
+			if (!_show_overlay)
+				tm_flags |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
+			ImGui::Begin("##sherbet_timers", nullptr, tm_flags);
+			{
+				ImDrawList *const tm_dl = ImGui::GetWindowDrawList();
+				const ImVec2 tm_p0 = ImGui::GetWindowPos();
+				// 게임 중엔 조용히, 메뉴가 열려 있으면(옮기는 중) 또렷하게.
+				const float tm_a = _show_overlay ? 1.0f : 0.75f;
+				tm_dl->AddRectFilled(tm_p0, ImVec2(tm_p0.x + tm_w, tm_p0.y + tm_h),
+					sherbet::with_alpha(tm_t.panel, static_cast<ImU32>(175 * tm_a)), tm_h * 0.5f);
+				if (_show_overlay)
+					tm_dl->AddRect(tm_p0, ImVec2(tm_p0.x + tm_w, tm_p0.y + tm_h),
+						sherbet::with_alpha(tm_t.border, static_cast<ImU32>(150 * tm_a)), tm_h * 0.5f, 0, 1.5f);
+				float tm_x = tm_p0.x + tm_px;
+				for (int i = 0; i < 2; ++i)
+				{
+					if (tm_left[i] < 0)
+						continue;
+					tm_dl->AddText(tm_font, tm_sz, ImVec2(tm_x, tm_p0.y + tm_py),
+						sherbet::with_alpha(tm_t.text, static_cast<ImU32>(240 * tm_a)), tm_text[i]);
+					tm_x += tm_seg[i] + tm_gap;
+				}
+				ImGui::Dummy(ImVec2(tm_w, tm_h));
+				if (_show_overlay && ImGui::IsWindowHovered())
+					ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+
+				if (tm_drag)
+				{
+					const ImVec2 wp = ImGui::GetWindowPos();
+					const float nx = ImClamp(tm_room_x > 1.0f ? (wp.x - tm_vp->Pos.x) / tm_room_x : 0.5f, 0.0f, 1.0f);
+					const float ny = ImClamp(tm_room_y > 1.0f ? (wp.y - tm_vp->Pos.y) / tm_room_y : 0.0f, 0.0f, 1.0f);
+					if (fabsf(nx - _sherbet_timer_pos[0]) > 0.001f || fabsf(ny - _sherbet_timer_pos[1]) > 0.001f)
+					{
+						_sherbet_timer_pos[0] = nx;
+						_sherbet_timer_pos[1] = ny;
+						save_config();
+					}
+				}
+			}
+			ImGui::End();
+			ImGui::PopStyleVar(3);
+		}
 	}
 
 	// SHERBET: 한글/영문 표시 — 화면 위쪽 가운데에 작은 알약 하나. 화면을 가리지 않게 평소엔 흐리고,
@@ -3231,8 +3372,9 @@ void reshade::runtime::draw_gui()
 	}
 
 #ifdef SHERBET_UI_HARNESS
-	// 닫힌 뒤 사라지는 장면은 본래 저장 조건(_show_overlay)에 안 걸려서 여기서 직접 찍는다
-	if (_should_save_screenshot && _screenshot_save_gui && sherbet_ghost)
+	// 메뉴가 닫힌 채 그려지는 것(사라지는 장면·게임 중 알림)은 본래 저장 조건(_show_overlay)에 안 걸려서 여기서 직접 찍는다.
+	// 여기까지 왔다는 것 자체가 위 early-out 을 안 탔다는 뜻이다 — 탔으면 파일이 안 생긴다.
+	if (_should_save_screenshot && _screenshot_save_gui && !_show_overlay)
 		save_screenshot("Overlay");
 #endif
 
@@ -7125,7 +7267,7 @@ void reshade::runtime::draw_gui_settings()
 	// ⚠️ 번호는 config(SherbetSettingsSeg)에 저장된다 — 재배치하지 말 것.
 	{
 		const int on_tools = (_sherbet_mag_on ? 1 : 0) + ((_sherbet_ime_on && sherbet_feature_unlocked("imefix")) ? 1 : 0);
-		const int on_alarm = (_sherbet_alarm_on ? 1 : 0) + (_sherbet_ad_on ? 1 : 0);
+		const int on_alarm = (_sherbet_alarm_on ? 1 : 0) + (_sherbet_ad_on ? 1 : 0) + (_sherbet_afk_on ? 1 : 0);
 		const int on_deco = (_sherbet_bg_on && sherbet_feature_unlocked("custompicture")) ? 1 : 0;
 		const auto seg_pill = [&](int idx, const char *name, int on_count) {
 			// ### 로 ID 를 고정한다 — 개수가 바뀌어 글자가 달라져도 같은 버튼이다.
@@ -7471,7 +7613,7 @@ void reshade::runtime::draw_gui_settings()
 	} // imefix 열림
 	}
 
-	// SHERBET: 알림 세그먼트 — 일일 알림과 광고알리미. 창이 넓으면 카드 두 장을 나란히 둔다.
+	// SHERBET: 알림 세그먼트 — 일일 알림·광고알리미·자리비움 알리미. 창이 넓으면 카드를 두 장씩 나란히 둔다.
 	if (_sherbet_settings_seg == 1)
 	{
 	const bool alarm_two_col = ImGui::GetContentRegionAvail().x >= 40.0f * ImGui::GetFontSize() &&
@@ -7595,7 +7737,61 @@ void reshade::runtime::draw_gui_settings()
 				sherbet::adalarm::restart(_sherbet_ad, ad_now, _sherbet_ad_interval);
 		}
 
+		if (ImGui::Checkbox("\xEB\x82\xA8\xEC\x9D\x80 \xEC\x8B\x9C\xEA\xB0\x84\xEC\x9D\x84 \xED\x99\x94\xEB\xA9\xB4\xEC\x97\x90 \xED\x91\x9C\xEC\x8B\x9C##ad_show", &_sherbet_ad_show)) // "남은 시간을 화면에 표시"
+			modified = true;
+		if (_sherbet_ad_show)
+			sherbet_hint("\xEB\xA9\x94\xEB\x89\xB4\xEB\xA5\xBC \xEC\x97\xB0 \xEC\xB1\x84\xEB\xA1\x9C \xED\x99\x94\xEB\xA9\xB4\xEC\x9D\x98 \xEB\x82\xA8\xEC\x9D\x80 \xEC\x8B\x9C\xEA\xB0\x84 \xED\x91\x9C\xEC\x8B\x9C\xEB\xA5\xBC \xEB\x81\x8C\xEC\x96\xB4\xEC\x84\x9C \xEC\x9B\x90\xED\x95\x98\xEB\x8A\x94 \xEA\xB3\xB3\xEC\x9C\xBC\xEB\xA1\x9C \xEC\x98\xAE\xEA\xB8\xB8 \xEC\x88\x98 \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94."); // "메뉴를 연 채로 화면의 남은 시간 표시를 끌어서 원하는 곳으로 옮길 수 있어요."
+
 		sherbet_hint("\xEC\xA0\x95\xED\x95\x9C \xEA\xB0\x84\xEA\xB2\xA9\xEB\xA7\x88\xEB\x8B\xA4 \xED\x99\x94\xEB\xA9\xB4 \xEC\x9C\x84\xEC\xAA\xBD\xEC\x97\x90 \xEC\x9E\xA0\xEC\x8B\x9C \xEB\x96\xB4\xEB\x8B\xA4\xEA\xB0\x80 \xEC\x82\xAC\xEB\x9D\xBC\xEC\xA0\xB8\xEC\x9A\x94. \xEA\xB4\x91\xEA\xB3\xA0\xEB\xA5\xBC \xEC\x98\xAC\xEB\xA6\xB0 \xEC\xA7\x81\xED\x9B\x84 '\xEB\x8B\xA4\xEC\x8B\x9C \xEC\x84\xB8\xEA\xB8\xB0'\xEB\xA5\xBC \xEB\x88\x84\xEB\xA5\xB4\xEB\xA9\xB4 \xEC\xBF\xA8\xED\x83\x80\xEC\x9E\x84\xEC\x97\x90 \xEB\x94\xB1 \xEB\xA7\x9E\xEC\xB6\xB0\xEC\xA0\xB8\xEC\x9A\x94. \xEC\x98\xA4\xEB\xB2\x84\xEB\xA0\x88\xEC\x9D\xB4\xEB\xA5\xBC \xEB\x8B\xAB\xEC\x95\x84 \xEB\x91\x94 \xEC\xA4\x91\xEC\x97\x90\xEB\x8F\x84 \xEB\xB3\xB4\xEC\x97\xAC\xEC\x9A\x94."); // "정한 간격마다 화면 위쪽에 잠시 떴다가 사라져요. 광고를 올린 직후 '다시 세기'를 누르면 쿨타임에 딱 맞춰져요. 오버레이를 닫아 둔 중에도 보여요."
+	}
+	sherbet::end_card();
+
+	if (alarm_two_col)
+		ImGui::TableNextColumn();
+	else
+		ImGui::Spacing();
+
+	// SHERBET: 자리비움 알리미 — 이동 키를 안 누른 채 정한 시간이 지나면 화면에 경고를 띄운다(무료).
+	// 캐릭터를 대신 움직이지 않는다. 알려 주기만 한다.
+	sherbet::begin_card("##set_afk");
+	{
+		const double afk_now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+
+		// 상태 줄: "켜짐 · 가만히 9분 · 경고까지 3:12" / "켜짐 · 가만히 9분 · 경고 중" / "꺼짐 · 가만히 9분"
+		char afk_st[128];
+		const int afk_left = sherbet::afk::seconds_left(_sherbet_afk, afk_now, _sherbet_afk_minutes);
+		if (_sherbet_afk_on && afk_left > 0)
+			std::snprintf(afk_st, sizeof(afk_st), "\xEC\xBC\x9C\xEC\xA7\x90 \xC2\xB7 \xEA\xB0\x80\xEB\xA7\x8C\xED\x9E\x88 %d\xEB\xB6\x84 \xC2\xB7 \xEA\xB2\xBD\xEA\xB3\xA0\xEA\xB9\x8C\xEC\xA7\x80 %d:%02d", // "켜짐 · 가만히 N분 · 경고까지 m:ss"
+				_sherbet_afk_minutes, afk_left / 60, afk_left % 60);
+		else if (_sherbet_afk_on && afk_left == 0)
+			std::snprintf(afk_st, sizeof(afk_st), "\xEC\xBC\x9C\xEC\xA7\x90 \xC2\xB7 \xEA\xB0\x80\xEB\xA7\x8C\xED\x9E\x88 %d\xEB\xB6\x84 \xC2\xB7 \xEA\xB2\xBD\xEA\xB3\xA0 \xEC\xA4\x91", _sherbet_afk_minutes); // "켜짐 · 가만히 N분 · 경고 중"
+		else
+			std::snprintf(afk_st, sizeof(afk_st), "%s \xC2\xB7 \xEA\xB0\x80\xEB\xA7\x8C\xED\x9E\x88 %d\xEB\xB6\x84", // "켜짐/꺼짐 · 가만히 N분"
+				_sherbet_afk_on ? "\xEC\xBC\x9C\xEC\xA7\x90" : "\xEA\xBA\xBC\xEC\xA7\x90", _sherbet_afk_minutes);
+
+		if (card_head(ICON_FK_HOURGLASS_HALF "  " "\xEC\x9E\x90\xEB\xA6\xAC\xEB\xB9\x84\xEC\x9B\x80 \xEC\x95\x8C\xEB\xA6\xAC\xEB\xAF\xB8", "##afk_on", &_sherbet_afk_on, afk_st, _sherbet_afk_on)) // "자리비움 알리미"
+		{
+			// 켜는 순간부터 센다.
+			_sherbet_afk = sherbet::afk::state();
+			modified = true;
+		}
+
+		ImGui::SetNextItemWidth(ImMax(90.0f, 4.0f * ImGui::GetFontSize()));
+		if (ImGui::DragInt("##afkm", &_sherbet_afk_minutes, 0.1f, sherbet::afk::kMinMinutes, sherbet::afk::kMaxMinutes, "%d\xEB\xB6\x84")) // "..분"
+			modified = true;
+		_sherbet_afk_minutes = sherbet::afk::clamp_minutes(_sherbet_afk_minutes);
+
+		// 테스트 — 정한 시간을 기다리지 않고 모양을 본다. 실제 경고와 같은 길(show.remaining)로 띄운다.
+		ImGui::SameLine();
+		if (sherbet::pill_button(ICON_FK_HOURGLASS_HALF "  " "\xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8##afk", false)) // "테스트"
+			_sherbet_afk.show.remaining = 4.0f;
+
+		if (ImGui::Checkbox("\xEB\x82\xA8\xEC\x9D\x80 \xEC\x8B\x9C\xEA\xB0\x84\xEC\x9D\x84 \xED\x99\x94\xEB\xA9\xB4\xEC\x97\x90 \xED\x91\x9C\xEC\x8B\x9C##afk_show", &_sherbet_afk_show)) // "남은 시간을 화면에 표시"
+			modified = true;
+		if (_sherbet_afk_show)
+			sherbet_hint("\xEB\xA9\x94\xEB\x89\xB4\xEB\xA5\xBC \xEC\x97\xB0 \xEC\xB1\x84\xEB\xA1\x9C \xED\x99\x94\xEB\xA9\xB4\xEC\x9D\x98 \xEB\x82\xA8\xEC\x9D\x80 \xEC\x8B\x9C\xEA\xB0\x84 \xED\x91\x9C\xEC\x8B\x9C\xEB\xA5\xBC \xEB\x81\x8C\xEC\x96\xB4\xEC\x84\x9C \xEC\x9B\x90\xED\x95\x98\xEB\x8A\x94 \xEA\xB3\xB3\xEC\x9C\xBC\xEB\xA1\x9C \xEC\x98\xAE\xEA\xB8\xB8 \xEC\x88\x98 \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94."); // "메뉴를 연 채로 화면의 남은 시간 표시를 끌어서 원하는 곳으로 옮길 수 있어요."
+
+		sherbet_hint("\xEC\x9D\xB4\xEB\x8F\x99 \xED\x82\xA4(W\xC2\xB7" "A\xC2\xB7S\xC2\xB7" "D)\xEB\xA5\xBC \xEB\x88\x84\xEB\xA5\xB4\xEC\xA7\x80 \xEC\x95\x8A\xEC\x9D\x80 \xEC\xB1\x84 \xEC\xA0\x95\xED\x95\x9C \xEC\x8B\x9C\xEA\xB0\x84\xEC\x9D\xB4 \xEC\xA7\x80\xEB\x82\x98\xEB\xA9\xB4 \xED\x99\x94\xEB\xA9\xB4 \xEC\x9C\x84\xEC\xAA\xBD\xEC\x97\x90 \xEA\xB2\xBD\xEA\xB3\xA0\xEA\xB0\x80 \xEB\x96\xA0\xEC\x9A\x94. \xEC\x9B\x80\xEC\xA7\x81\xEC\x9D\xB4\xEB\xA9\xB4 \xEC\x82\xAC\xEB\x9D\xBC\xEC\xA7\x80\xEA\xB3\xA0 \xEC\xB2\x98\xEC\x9D\x8C\xEB\xB6\x80\xED\x84\xB0 \xEB\x8B\xA4\xEC\x8B\x9C \xEC\x84\xB8\xEC\x9A\x94. \xEC\xB1\x84\xED\x8C\x85 \xEC\xB9\xA0 \xEB\x95\x8C\xEC\xB2\x98\xEB\x9F\xBC \xED\x86\xA1 \xEB\x88\x84\xEB\xA5\xB4\xEB\x8A\x94 \xEA\xB1\xB4 \xEC\x9B\x80\xEC\xA7\x81\xEC\x9D\xB8 \xEA\xB1\xB8\xEB\xA1\x9C \xEC\xB9\x98\xEC\xA7\x80 \xEC\x95\x8A\xEC\x95\x84\xEC\x9A\x94. \xEC\x98\xA4\xEB\xB2\x84\xEB\xA0\x88\xEC\x9D\xB4\xEB\xA5\xBC \xEB\x8B\xAB\xEC\x95\x84 \xEB\x91\x94 \xEC\xA4\x91\xEC\x97\x90\xEB\x8F\x84 \xEB\xB3\xB4\xEC\x97\xAC\xEC\x9A\x94."); // "이동 키(W·A·S·D)를 누르지 않은 채 정한 시간이 지나면 화면 위쪽에 경고가 떠요. 움직이면 사라지고 처음부터 다시 세요. 채팅 칠 때처럼 톡 누르는 건 움직인 걸로 치지 않아요. 오버레이를 닫아 둔 중에도 보여요."
 	}
 	sherbet::end_card();
 

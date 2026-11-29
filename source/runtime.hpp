@@ -11,6 +11,7 @@
 #include "sherbet_auth.hpp"
 #include "sherbet_alarm.hpp"
 #include "sherbet_adalarm.hpp"
+#include "sherbet_afk.hpp"
 #include "sherbet_magnifier.hpp"
 #include "sherbet_spray.hpp"
 #include "sherbet_aim.hpp"
@@ -495,6 +496,17 @@ namespace reshade
 		float _sherbet_ad_secs = 6.0f;         // 화면에 띄워 두는 시간
 		std::string _sherbet_ad_text;          // 비우면 기본 문구
 		sherbet::adalarm::state _sherbet_ad;   // 세션 상태(디스크에 안 남긴다)
+
+		// SHERBET: 자리비움 알리미 — 이동 키를 안 누른 채 정한 시간(기본 9분)이 지나면 움직일 때까지 경고를 띄운다.
+		// ⚠️ _sherbet_afk_on 도 draw_gui() 의 early-out 조건에 들어간다(일일 알림과 같은 이유).
+		bool _sherbet_afk_on = false;
+		int  _sherbet_afk_minutes = sherbet::afk::kDefaultMinutes;
+		sherbet::afk::state _sherbet_afk;      // 세션 상태(디스크에 안 남긴다)
+
+		// SHERBET: 남은 시간 표시 — 자리비움 경고·다음 광고 알림까지 남은 시간을 게임 중에 작은 알약으로 계속 보여 준다.
+		bool _sherbet_ad_show = true;
+		bool _sherbet_afk_show = true;
+		float _sherbet_timer_pos[2] = { 0.5f, 0.05f }; // 화면 비율(0=왼쪽/위, 1=오른쪽/아래). 메뉴 연 채로 끌어서 옮긴다
 
 		// SHERBET: 한글 키밀림 방지 — 평소엔 영문, 채팅 키(보통 T)면 한글, Enter·Esc 면 영문(sherbet_ime.hpp).
 		// 실제 전환은 input 이 창 스레드에서 한다. 이 값들은 draw_gui() 앞부분(early-out 위)에서 매 프레임 넘긴다.
