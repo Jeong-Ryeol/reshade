@@ -241,6 +241,16 @@ namespace reshade
 				_sherbet_ime_chat_vks[i].store(i < count ? chat_vks[i] : 0u, std::memory_order_relaxed);
 			_sherbet_ime_korean_on_chat.store(korean_on_chat, std::memory_order_relaxed);
 		}
+		// SHERBET: 귓속말 — 채팅이 열린 채 이 영역(화면 비율 x, y, w, h)을 누르면 귓속말로 보고 Enter 에도 한글을 유지한다.
+		// 영역을 아직 안 잡았으면(w 나 h 가 0) 꺼진 것과 같다.
+		void sherbet_ime_whisper_config(bool enabled, const float area[4])
+		{
+			for (int i = 0; i < 4; ++i)
+				_sherbet_ime_whisper_area[i].store(area[i], std::memory_order_relaxed);
+			_sherbet_ime_whisper_on.store(enabled && area[2] > 0.0f && area[3] > 0.0f, std::memory_order_relaxed);
+		}
+		// 지금 귓속말 중으로 보고 있는가(렌더 스레드가 '이동 키를 길게 눌렀다' 를 볼 때 쓴다).
+		bool sherbet_ime_whisper_active() const { return _sherbet_ime_whisper_active.load(std::memory_order_relaxed); }
 		void sherbet_ime_request_english() { _sherbet_ime_english_requested.store(true, std::memory_order_relaxed); }
 		// 사이드공지 작은 창이 열렸다 — 한글로(키밀림 방지가 꺼져 있어도). 메뉴가 키보드를 잡고 있어도 다음 메시지에서
 		// 바꾸고, 바꾸기 전 상태를 기억해 둔다. 창이 닫히면 sherbet_ime_request_restore 로 되돌린다.
@@ -297,6 +307,10 @@ namespace reshade
 		bool _sherbet_ime_shift_down = false;         // 창 스레드 전용 — Shift+Alt(자판 전환) 판정용
 		bool _sherbet_ime_alt_down = false;
 		bool _sherbet_ime_alt_shift = false;
+		bool _sherbet_ime_whisper = false;            // 창 스레드 전용 — 귓속말 창에서 치는 중
+		std::atomic<bool> _sherbet_ime_whisper_on { false };
+		std::atomic<float> _sherbet_ime_whisper_area[4] = {}; // 귓속말 버튼 자리(화면 비율 x, y, w, h)
+		std::atomic<bool> _sherbet_ime_whisper_active { false }; // 창 스레드가 쓰고 렌더 스레드가 읽는다
 		uint64_t _frame_count = 0; // Keep track of frame count to identify windows with a lot of rendering
 		std::wstring _text_input;
 		std::wstring _text_composition; // SHERBET: 조합 중인 글자 — 매 프레임 지우지 않는다(조합이 끝나야 지운다)

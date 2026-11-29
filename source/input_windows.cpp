@@ -337,8 +337,10 @@ bool reshade::input::handle_window_message(const void *message_data)
 		static_assert(sherbet::ime::kMaxChatKeys == reshade::input::kSherbetImeMaxChatKeys, "chat key count mismatch");
 		for (int i = 0; i < sherbet::ime::kMaxChatKeys; ++i)
 			chat_keys.k[i] = input->_sherbet_ime_chat_vks[i].load(std::memory_order_relaxed);
+		// 귓속말 옵션을 껐으면 하던 귓속말 판정도 버린다 — 안 그러면 Enter 가 계속 한글로 남는다.
 		sherbet::ime::state st { input->_sherbet_ime_chat_open, input->_sherbet_ime_english_on_release,
-			input->_sherbet_ime_shift_down, input->_sherbet_ime_alt_down, input->_sherbet_ime_alt_shift };
+			input->_sherbet_ime_shift_down, input->_sherbet_ime_alt_down, input->_sherbet_ime_alt_shift,
+			input->_sherbet_ime_whisper && input->_sherbet_ime_whisper_on.load(std::memory_order_relaxed) };
 		const sherbet::ime::action act = key_up
 			? sherbet::ime::on_key_up(st, true, vk, blocking)
 			: sherbet::ime::on_key_down(st, true, input->_sherbet_ime_korean_on_chat.load(std::memory_order_relaxed), chat_keys, vk, blocking,
@@ -348,9 +350,35 @@ bool reshade::input::handle_window_message(const void *message_data)
 		input->_sherbet_ime_shift_down = st.shift_down;
 		input->_sherbet_ime_alt_down = st.alt_down;
 		input->_sherbet_ime_alt_shift = st.alt_shift;
+		input->_sherbet_ime_whisper = st.whisper;
+		input->_sherbet_ime_whisper_active.store(st.whisper, std::memory_order_relaxed);
 		const int want = act == sherbet::ime::action::to_korean ? 1 : act == sherbet::ime::action::to_english ? 0 : -1;
 		if (want >= 0 || (key_up && sherbet::ime::reads_ime(vk, chat_keys)))
 			sherbet_ime_apply(want);
+	};
+	// SHERBET: 귓속말 — 채팅이 열린 채 정해 둔 귓속말 버튼 자리를 눌렀으면, 그 뒤로는 Enter 에도 한글 그대로다
+	// (sherbet_ime.hpp 의 on_click). 왼쪽 버튼이 raw input 과 WM_LBUTTONDOWN 양쪽으로 와도 판단이 멱등이다.
+	// 누른 자리는 게임 창 좌표로 받는다. 영역은 화면 비율이라 창 크기로 나눠 비교한다.
+	const auto sherbet_ime_click = [&](POINT at) {
+		if (!sherbet_ime_thread || !input->_sherbet_ime_whisper_on.load(std::memory_order_relaxed))
+			return;
+		RECT rc;
+		if (!GetClientRect(static_cast<HWND>(input->_window), &rc) || rc.right <= 0 || rc.bottom <= 0)
+			return;
+		const float nx = static_cast<float>(at.x) / static_cast<float>(rc.right);
+		const float ny = static_cast<float>(at.y) / static_cast<float>(rc.bottom);
+		float area[4];
+		for (int i = 0; i < 4; ++i)
+			area[i] = input->_sherbet_ime_whisper_area[i].load(std::memory_order_relaxed);
+		const bool in_area = nx >= area[0] && nx <= area[0] + area[2] && ny >= area[1] && ny <= area[1] + area[3];
+		sherbet::ime::state st { input->_sherbet_ime_chat_open, input->_sherbet_ime_english_on_release,
+			input->_sherbet_ime_shift_down, input->_sherbet_ime_alt_down, input->_sherbet_ime_alt_shift, input->_sherbet_ime_whisper };
+		const sherbet::ime::action act = sherbet::ime::on_click(st, true, input->_sherbet_ime_korean_on_chat.load(std::memory_order_relaxed),
+			in_area, input->is_blocking_mouse_input() || input->is_blocking_keyboard_input());
+		input->_sherbet_ime_whisper = st.whisper;
+		input->_sherbet_ime_whisper_active.store(st.whisper, std::memory_order_relaxed);
+		if (act == sherbet::ime::action::to_korean)
+			sherbet_ime_apply(1);
 	};
 	// 메뉴를 닫았거나 다른 프로그램에서 돌아왔을 때(렌더 스레드가 요청) — 키를 누르기 전에, 돌아오며 움직이는
 	// 마우스 메시지에서 먼저 영문으로 바꾼다. 그래야 돌아와서 처음 누르는 무빙 키부터 영문이다.
@@ -360,6 +388,8 @@ bool reshade::input::handle_window_message(const void *message_data)
 	{
 		input->_sherbet_ime_chat_open = false;
 		input->_sherbet_ime_english_on_release = false;
+		input->_sherbet_ime_whisper = false;
+		input->_sherbet_ime_whisper_active.store(false, std::memory_order_relaxed);
 		sherbet_ime_apply(0);
 	}
 	// 사이드공지 작은 창이 열렸다(렌더 스레드가 요청) — 메뉴가 키보드를 잡고 있어도 한글로 바꾼다.
@@ -441,7 +471,7 @@ bool reshade::input::handle_window_message(const void *message_data)
 				break; // Input is already handled (since legacy mouse messages are enabled), so nothing to do here
 
 			if (raw_data.data.mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN)
-				input->_keys[VK_LBUTTON] = 0x88;
+				input->_keys[VK_LBUTTON] = 0x88, sherbet_ime_click(details.pt); // SHERBET: raw input 엔 좌표가 없다 — 그때의 커서 자리(위에서 창 좌표로 바꿔 둔 것)
 			else if (raw_data.data.mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP)
 				input->_keys[VK_LBUTTON] = 0x08;
 			if (raw_data.data.mouse.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_DOWN)
@@ -579,6 +609,13 @@ bool reshade::input::handle_window_message(const void *message_data)
 	case WM_LBUTTONDOWN:
 	case WM_LBUTTONDBLCLK: // Double clicking generates this sequence: WM_LBUTTONDOWN -> WM_LBUTTONUP -> WM_LBUTTONDBLCLK -> WM_LBUTTONUP, so handle it like a normal down
 		input->_keys[VK_LBUTTON] = 0x88;
+		{
+			// SHERBET: 메시지가 말하는 클릭 자리(그 창 기준)를 게임 창 좌표로 옮겨서 본다.
+			POINT at = { static_cast<short>(LOWORD(details.lParam)), static_cast<short>(HIWORD(details.lParam)) };
+			if (details.hwnd != static_cast<HWND>(input->_window))
+				MapWindowPoints(details.hwnd, static_cast<HWND>(input->_window), &at, 1);
+			sherbet_ime_click(at);
+		}
 		break;
 	case WM_LBUTTONUP:
 		input->_keys[VK_LBUTTON] = 0x08;

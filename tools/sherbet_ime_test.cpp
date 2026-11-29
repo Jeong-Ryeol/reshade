@@ -228,8 +228,130 @@ static void test_alt_shift()
 	assert(!menu.shift_down && !menu.alt_down && !menu.alt_shift);
 }
 
+static action click(state &st, bool in_area, bool blocking = false, bool enabled = true)
+{
+	return on_click(st, enabled, true, in_area, blocking);
+}
+
+// 귓속말: T 로 채팅을 열고 귓속말 버튼 자리를 누르면, Enter 로 보내도 한글 그대로다. Esc 로 닫으면 영문.
+static void test_whisper_keeps_korean_on_enter()
+{
+	state st;
+	assert(down(st, 'T') == action::to_korean);
+	assert(up(st, 'T') == action::none);
+	assert(click(st, true) == action::to_korean);
+	assert(st.whisper);
+	for (int i = 0; i < 3; ++i) // 귓속말 세 번 — 예전엔 두 번째부터 영문이었다
+	{
+		assert(down(st, 'D') == action::none && up(st, 'D') == action::none);
+		assert(down(st, kVkReturn) == action::none);
+		assert(up(st, kVkReturn) == action::none);
+		assert(st.whisper && st.chat_open);
+	}
+	assert(down(st, kVkEscape) == action::none);
+	assert(up(st, kVkEscape) == action::to_english);
+	assert(!st.whisper && !st.chat_open);
+	// 닫은 뒤의 일반 채팅은 예전 그대로 Enter 에 영문
+	assert(down(st, 'T') == action::to_korean);
+	assert(down(st, kVkReturn) == action::none);
+	assert(up(st, kVkReturn) == action::to_english);
+}
+
+// 채팅이 안 열려 있을 때 그 자리를 눌러도(게임 중 사격) 귓속말로 보지 않는다 — 한글이 되면 무빙이 밀린다.
+static void test_whisper_click_needs_open_chat()
+{
+	state st;
+	assert(click(st, true) == action::none && !st.whisper);
+	// 일반 채팅을 Enter 로 끝낸 뒤에 누른 것도 아니다
+	down(st, 'T');
+	down(st, kVkReturn);
+	assert(up(st, kVkReturn) == action::to_english);
+	assert(click(st, true) == action::none && !st.whisper);
+	// 채팅은 열었지만 다른 곳을 눌렀다 / 메뉴가 입력을 잡고 있다 / 옵션이 꺼져 있다
+	down(st, 'T');
+	assert(click(st, false) == action::none && !st.whisper);
+	assert(click(st, true, true) == action::none && !st.whisper);
+	assert(click(st, true, false, false) == action::none && !st.whisper);
+	// 그 상태의 Enter 는 예전 그대로 영문
+	down(st, kVkReturn);
+	assert(up(st, kVkReturn) == action::to_english);
+}
+
+// 같은 클릭이 두 번 와도(raw input + WM_LBUTTONDOWN) 결과가 같다.
+// 귓속말 창 안의 다른 곳(상대 고르기·입력칸·보내기)을 눌러도 귓속말은 안 끝난다.
+static void test_whisper_click_idempotent()
+{
+	state st;
+	down(st, 'T');
+	assert(click(st, true) == action::to_korean);
+	assert(click(st, true) == action::to_korean);
+	assert(click(st, false) == action::none && st.whisper);
+	assert(down(st, kVkReturn) == action::none && up(st, kVkReturn) == action::none);
+	assert(down(st, 'T') == action::none); // 귓속말에 ㅅ 을 친 것 — 채팅을 새로 연 게 아니다
+	assert(st.whisper);
+}
+
+// 메뉴를 닫으며(또는 이동 키를 길게 눌러) 걸린 영문 요청은 귓속말도 끝낸다. 그 뒤 Enter 는 예전 그대로.
+static void test_whisper_cleared_by_requested_english()
+{
+	state st;
+	down(st, 'T');
+	click(st, true);
+	assert(down(st, 'W', true, false, true) == action::to_english);
+	assert(!st.whisper && !st.chat_open);
+	down(st, 'T');
+	down(st, kVkReturn);
+	assert(up(st, kVkReturn) == action::to_english);
+}
+
+// 귓속말 창을 X 로 닫고 움직이면: 이동 키 하나를 0.3초 넘게 누른 순간 끝난 것으로 본다. 타자는 아니다.
+static void test_whisper_move_hold()
+{
+	const bool none[kMoveKeys] = { false, false, false, false };
+	const bool w[kMoveKeys] = { true, false, false, false };
+	const bool s[kMoveKeys] = { false, false, true, false };
+	const bool d[kMoveKeys] = { false, false, false, true };
+	const bool sd[kMoveKeys] = { false, false, true, true };
+
+	// 타자: W(ㅈ)를 0.1초씩 스무 번
+	move_hold h;
+	double t = 0.0;
+	for (int i = 0; i < 20; ++i, t += 0.25)
+	{
+		assert(!moved_out_of_whisper(h, t, true, w));
+		assert(!moved_out_of_whisper(h, t + 0.1, true, w));
+		assert(!moved_out_of_whisper(h, t + 0.11, true, none));
+	}
+	// 겹쳐 치기: D 를 떼기 전에 S, S 를 떼기 전에 D … 누름이 1초 넘게 이어져 보여도 각 키는 0.2초다
+	move_hold h2;
+	t = 10.0;
+	for (int i = 0; i < 5; ++i, t += 0.3)
+	{
+		assert(!moved_out_of_whisper(h2, t, true, d));
+		assert(!moved_out_of_whisper(h2, t + 0.15, true, sd));
+		assert(!moved_out_of_whisper(h2, t + 0.2, true, s));
+		assert(!moved_out_of_whisper(h2, t + 0.29, true, sd));
+	}
+	// 무빙: W 를 누른 채 0.3초
+	move_hold h3;
+	assert(!moved_out_of_whisper(h3, 100.0, true, w));
+	assert(!moved_out_of_whisper(h3, 100.25, true, w));
+	assert(moved_out_of_whisper(h3, 100.31, true, w));
+	// 귓속말 중이 아니면 아무 일도 없고, 귓속말이 시작된 순간부터 잰다
+	move_hold h4;
+	assert(!moved_out_of_whisper(h4, 0.0, false, w));
+	assert(!moved_out_of_whisper(h4, 5.0, false, w));
+	assert(!moved_out_of_whisper(h4, 5.1, true, w));
+	assert(moved_out_of_whisper(h4, 5.45, true, w));
+}
+
 int main()
 {
+	test_whisper_keeps_korean_on_enter();
+	test_whisper_click_needs_open_chat();
+	test_whisper_click_idempotent();
+	test_whisper_cleared_by_requested_english();
+	test_whisper_move_hold();
 	test_chat_cycle();
 	test_fast_typing_after_t();
 	test_enter_then_t_overlap();
@@ -244,6 +366,6 @@ int main()
 	test_second_chat_key();
 	test_key_list_and_toggle();
 	test_alt_shift();
-	std::printf("sherbet_ime_test: 14 passed\n");
+	std::printf("sherbet_ime_test: 19 passed\n");
 	return 0;
 }

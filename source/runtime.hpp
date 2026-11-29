@@ -521,6 +521,12 @@ namespace reshade
 		int _sherbet_ime_last_mode = -1;   // 바뀐 순간을 알아채 잠깐 또렷하게 하려고
 		float _sherbet_ime_flash = 0.0f;   // 1 → 0 으로 가라앉는다
 		bool _sherbet_ime_was_fg = false;  // 게임 창이 앞에 있었는지 — 다른 프로그램에서 돌아온 순간을 잡는다
+		// 귓속말 — 채팅을 연 채 이 자리(귓속말 버튼)를 누르면 Enter 로 보내도 한글 그대로(sherbet_ime.hpp).
+		bool _sherbet_ime_whisper_on = false;
+		float _sherbet_ime_whisper_area[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; // 화면 비율 x, y, w, h. w·h 가 0 이면 아직 안 잡았다
+		bool _sherbet_ime_whisper_placing = false; // 표시를 끌어다 놓는 중(큰 메뉴는 숨긴다)
+		float _sherbet_ime_whisper_intro = 0.0f;   // 놓기 화면이 뜬 뒤 흐른 시간(초) — 처음에 눈에 띄게 잡아 주는 연출용
+		sherbet::ime::move_hold _sherbet_ime_move_hold; // 귓속말 중 이동 키를 길게 눌렀는지(세션 상태)
 
 		// SHERBET: 사이드공지(sherbet_sidenotice.hpp) — 단축키로 작은 창을 띄워 장소 몇 글자로 공지를 찾아
 		// Enter 면 채팅으로 바로 올리고(채팅 키 → Ctrl+V → Enter), 클릭하면 복사만 한다.

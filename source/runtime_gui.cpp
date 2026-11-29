@@ -403,6 +403,10 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	config.get("OVERLAY", "SherbetImePos", _sherbet_ime_pos);
 	_sherbet_ime_pos[0] = ImClamp(_sherbet_ime_pos[0], 0.0f, 1.0f);
 	_sherbet_ime_pos[1] = ImClamp(_sherbet_ime_pos[1], 0.0f, 1.0f);
+	config.get("OVERLAY", "SherbetImeWhisperOn", _sherbet_ime_whisper_on);
+	config.get("OVERLAY", "SherbetImeWhisperArea", _sherbet_ime_whisper_area);
+	for (float &v : _sherbet_ime_whisper_area)
+		v = ImClamp(v, 0.0f, 1.0f);
 	{
 		// 채팅 키 목록. 없으면(1.13.2 까지의 설정) 예전 채팅 키 1·2 를 이어받고 F9(이모트)·F10(치장)을 더한다.
 		// 사용자가 키를 전부 지워 저장했다면 0 만 든 목록이 있으므로 기본값으로 되살리지 않는다.
@@ -728,6 +732,8 @@ void reshade::runtime::save_config_gui(ini_file &config) const
 	config.set("OVERLAY", "SherbetImeKoreanOnChat", _sherbet_ime_korean_on_chat);
 	config.set("OVERLAY", "SherbetImeShow", _sherbet_ime_show);
 	config.set("OVERLAY", "SherbetImePos", _sherbet_ime_pos);
+	config.set("OVERLAY", "SherbetImeWhisperOn", _sherbet_ime_whisper_on);
+	config.set("OVERLAY", "SherbetImeWhisperArea", _sherbet_ime_whisper_area);
 	config.set("INPUT", "SherbetImeChatKeys", _sherbet_ime_chat_keys.k);
 	config.set("INPUT", "SherbetSideChatKey", _sherbet_side_chat_key);
 	config.set("INPUT", "SherbetSideHotkey", _sherbet_side_key.k);
@@ -1231,6 +1237,22 @@ void reshade::runtime::draw_gui()
 		// ⚠️ 유료 기능(imefix) — 잠겨 있으면 켜 둔 설정이 남아 있어도 입력기를 건드리지 않는다.
 		const bool ime_active = _sherbet_ime_on && sherbet_feature_unlocked("imefix");
 		_input->sherbet_ime_config(ime_active, _sherbet_ime_chat_keys.k, sherbet::ime::kMaxChatKeys, _sherbet_ime_korean_on_chat);
+		_input->sherbet_ime_whisper_config(ime_active && _sherbet_ime_whisper_on, _sherbet_ime_whisper_area);
+		// 귓속말 창을 마우스(X)로 닫으면 Esc 도 Enter 도 안 온다 — 게임으로 돌아와 이동 키를 길게 누르면 영문으로 돌린다.
+		// 귓속말 중일 때만 본다. 아니면 재던 것을 지우고 끝난다(키 상태도 시계도 안 읽는다).
+		if (_input->sherbet_ime_whisper_active())
+		{
+			const bool ime_mv[sherbet::ime::kMoveKeys] = {
+				_input->is_key_down('W'), _input->is_key_down('A'), _input->is_key_down('S'), _input->is_key_down('D') };
+			if (sherbet::ime::moved_out_of_whisper(_sherbet_ime_move_hold,
+					std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+					!_input->is_blocking_keyboard_input(), ime_mv))
+				_input->sherbet_ime_request_english();
+		}
+		else
+		{
+			_sherbet_ime_move_hold = sherbet::ime::move_hold();
+		}
 		// 다른 프로그램(카톡 등)에서 한/영을 바꾸고 돌아와도 게임으로 오면 영문. 입력기 상태는 앱끼리 같이 바뀐다.
 		// 처음 켜졌을 때도 여기서 한 번 걸린다(_sherbet_ime_was_fg 초기값 false) — 게임은 영문으로 시작한다.
 		{
@@ -1359,6 +1381,7 @@ void reshade::runtime::draw_gui()
 			else if (cmd == "theme") sherbet::set_active_theme(arg.c_str());
 			else if (cmd == "wait") s_uih.wait = std::atoi(arg.c_str());
 			else if (cmd == "trace") s_uih.trace = std::atoi(arg.c_str());
+			else if (cmd == "wplace") { _sherbet_ime_whisper_placing = true; _sherbet_ime_whisper_intro = 0.0f; } // 귓속말 버튼 자리 잡기 화면
 			else if (cmd == "shot")
 			{
 				_screenshot_name = arg;
@@ -1386,7 +1409,7 @@ void reshade::runtime::draw_gui()
 			if ((_sherbet_side_quick || !_sherbet_side_fill_text.empty()) && _input != nullptr)
 				_input->sherbet_ime_request_restore();
 			// 큰 메뉴만 사라지는 연출을 한다. 작은 창(사이드공지)은 닫힌 직후에 채팅 키를 보내야 해서 바로 닫는다.
-			s_sherbet_closing = (!_sherbet_side_quick && !_sherbet_mag_picking) ? kSherbetCloseSec : 0.0f;
+			s_sherbet_closing = (!_sherbet_side_quick && !_sherbet_mag_picking && !_sherbet_ime_whisper_placing) ? kSherbetCloseSec : 0.0f;
 			_sherbet_side_quick = false; // 다음에 Home 으로 열면 늘 큰 메뉴
 			_sherbet_side_fill_text.clear(); // 칸 채우던 중에 닫았으면 다음엔 검색부터
 		}
@@ -2004,9 +2027,12 @@ void reshade::runtime::draw_gui()
 	if (_sherbet_ime_on && _sherbet_ime_show && _input != nullptr && sherbet_feature_unlocked("imefix"))
 	{
 		const int ime_mode = _input->sherbet_ime_mode();
-		if (ime_mode != _sherbet_ime_last_mode)
+		// 귓속말 중엔 '한글' 대신 '귓속말' — 따로 세어 한글→귓속말로 바뀔 때도 잠깐 또렷해진다.
+		const bool ime_whisper = ime_mode == 1 && _input->sherbet_ime_whisper_active();
+		const int ime_shown = ime_whisper ? 2 : ime_mode;
+		if (ime_shown != _sherbet_ime_last_mode)
 		{
-			_sherbet_ime_last_mode = ime_mode;
+			_sherbet_ime_last_mode = ime_shown;
 			_sherbet_ime_flash = 1.0f;
 		}
 		_sherbet_ime_flash = ImMax(0.0f, _sherbet_ime_flash - imgui_io.DeltaTime / 1.2f);
@@ -2019,10 +2045,14 @@ void reshade::runtime::draw_gui()
 			const float im_sz = _imgui_context->Style.FontSizeBase * 0.95f; // 상수 배율 — 동적 아틀라스 재굽기 방지
 			static const char *const kImeKo = "\xED\x95\x9C\xEA\xB8\x80"; // "한글"
 			static const char *const kImeEn = "\xEC\x98\x81\xEB\xAC\xB8"; // "영문"
+			static const char *const kImeWh = "\xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90"; // "귓속말"
 			const bool im_ko = ime_mode == 1;
-			const char *const im_label = im_ko ? kImeKo : kImeEn;
+			const char *const im_label = ime_whisper ? kImeWh : im_ko ? kImeKo : kImeEn;
 			// 폭은 두 글자 중 넓은 쪽으로 고정 — 바뀔 때 크기가 달라지면 비율 위치가 출렁인다.
-			const float im_tw = ImMax(im_font->CalcTextSizeA(im_sz, FLT_MAX, 0.0f, kImeKo).x, im_font->CalcTextSizeA(im_sz, FLT_MAX, 0.0f, kImeEn).x);
+			// 귓속말 옵션을 켠 사람만 세 글자 폭으로 잡는다(안 쓰는 사람의 표시는 그대로).
+			float im_tw = ImMax(im_font->CalcTextSizeA(im_sz, FLT_MAX, 0.0f, kImeKo).x, im_font->CalcTextSizeA(im_sz, FLT_MAX, 0.0f, kImeEn).x);
+			if (_sherbet_ime_whisper_on)
+				im_tw = ImMax(im_tw, im_font->CalcTextSizeA(im_sz, FLT_MAX, 0.0f, kImeWh).x);
 			const float im_th = im_font->CalcTextSizeA(im_sz, FLT_MAX, 0.0f, im_label).y;
 			const float im_r = im_sz * 0.2f, im_gap = im_sz * 0.45f, im_px = im_sz * 0.7f, im_py = im_sz * 0.3f;
 			const float im_w = im_px + im_r * 2.0f + im_gap + im_tw + im_px;
@@ -2166,6 +2196,136 @@ void reshade::runtime::draw_gui()
 				IM_COL32(20, 22, 28, 225), 12.0f);
 			hint->AddText(_sherbet_title_font, hs, hp, (_sherbet_mag_pick_msg > 0.0f)
 				? IM_COL32(255, 180, 90, 255) : IM_COL32(235, 240, 250, 255), pk_msg);
+		}
+	}
+
+	// SHERBET: 귓속말 버튼 자리 잡기 — 표시(작은 틀)를 끌어다 게임의 귓속말 버튼 위에 놓는다. 그 틀이 곧 클릭을 알아보는 자리다.
+	// 돋보기 영역 잡기와 같은 구조: 오버레이는 열린 채(게임 입력은 막힌다) 큰 메뉴만 숨겨서 게임 화면이 다 보이게 한다.
+	// 처음 뜰 때 화면이 어두워지며 큰 고리가 표시로 좁혀 들어온다 — 설명을 안 읽어도 무엇을 옮길지 눈에 들어오게(정렬 요청).
+	if (_sherbet_ime_whisper_placing && !_show_overlay)
+		_sherbet_ime_whisper_placing = false; // Home 으로 닫았다 — 취소
+	if (_sherbet_ime_whisper_placing)
+	{
+		const sherbet::theme &wp_t = sherbet::active_theme();
+		const ImGuiViewport *const wp_vp = ImGui::GetMainViewport();
+		const bool wp_first = _sherbet_ime_whisper_intro <= 0.0f;
+		_sherbet_ime_whisper_intro += ImMax(imgui_io.DeltaTime, 0.0001f);
+		const float wp_time = _sherbet_ime_whisper_intro;
+
+		if (wp_first)
+		{
+			// 잡아 둔 자리가 있으면 거기서, 없으면 화면 한가운데에 버튼만 한 크기로 시작한다.
+			float wp_w = _sherbet_ime_whisper_area[2] * wp_vp->Size.x, wp_h = _sherbet_ime_whisper_area[3] * wp_vp->Size.y;
+			ImVec2 wp_pos(wp_vp->Pos.x + _sherbet_ime_whisper_area[0] * wp_vp->Size.x, wp_vp->Pos.y + _sherbet_ime_whisper_area[1] * wp_vp->Size.y);
+			if (wp_w < 1.0f || wp_h < 1.0f)
+			{
+				wp_w = wp_h = ImMax(32.0f, wp_vp->Size.y * 0.035f);
+				wp_pos = ImVec2(wp_vp->Pos.x + (wp_vp->Size.x - wp_w) * 0.5f, wp_vp->Pos.y + (wp_vp->Size.y - wp_h) * 0.5f);
+			}
+			ImGui::SetNextWindowPos(wp_pos);
+			ImGui::SetNextWindowSize(ImVec2(wp_w, wp_h));
+		}
+		ImGui::SetNextWindowSizeConstraints(ImVec2(18.0f, 18.0f), ImVec2(wp_vp->Size.x * 0.5f, wp_vp->Size.y * 0.5f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_ResizeGrip, sherbet::with_alpha(wp_t.accent, 230));
+		ImGui::PushStyleColor(ImGuiCol_ResizeGripHovered, sherbet::with_alpha(wp_t.accent, 255));
+		ImGui::PushStyleColor(ImGuiCol_ResizeGripActive, sherbet::with_alpha(wp_t.accent, 255));
+		ImVec2 wp_p0, wp_sz;
+		// 끌어서 옮기고, 모서리를 끌어 크기를 맞춘다(창 크기 조절 그대로).
+		ImGui::Begin("##sherbet_whisper_mark", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+			ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoBackground);
+		{
+			wp_p0 = ImGui::GetWindowPos();
+			wp_sz = ImGui::GetWindowSize();
+			ImDrawList *const wp_dl = ImGui::GetWindowDrawList();
+			const ImVec2 wp_p1(wp_p0.x + wp_sz.x, wp_p0.y + wp_sz.y);
+			wp_dl->AddRectFilled(wp_p0, wp_p1, sherbet::with_alpha(wp_t.accent, 55), 6.0f);
+			wp_dl->AddRect(wp_p0, wp_p1, sherbet::with_alpha(wp_t.accent, 255), 6.0f, 0, 2.5f);
+			ImGui::Dummy(wp_sz);
+			if (ImGui::IsWindowHovered())
+				ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+		}
+		ImGui::End();
+		ImGui::PopStyleColor(3);
+		ImGui::PopStyleVar(3);
+
+		const ImVec2 wp_c(wp_p0.x + wp_sz.x * 0.5f, wp_p0.y + wp_sz.y * 0.5f);
+		const float wp_r1 = sqrtf(wp_sz.x * wp_sz.x + wp_sz.y * wp_sz.y) * 0.5f + 14.0f; // 표시를 감싸는 고리
+		ImDrawList *const wp_fg = ImGui::GetForegroundDrawList();
+		constexpr float kWpIn = 0.75f, kWpHold = 0.35f, kWpOut = 0.6f;
+		if (wp_time < kWpIn + kWpHold + kWpOut)
+		{
+			// 화면 전체가 어둡고, 밝은 구멍이 화면만 한 크기에서 표시로 좁혀 들어온다. 다 좁혀지면 어둠이 걷힌다.
+			const float wp_k = ImSaturate(wp_time / kWpIn);
+			const float wp_ease = 1.0f - (1.0f - wp_k) * (1.0f - wp_k) * (1.0f - wp_k);
+			const float wp_r0 = ImMax(wp_vp->Size.x, wp_vp->Size.y) * 0.6f;
+			const float wp_r = wp_r0 + (wp_r1 - wp_r0) * wp_ease;
+			const float wp_fade = wp_time < kWpIn + kWpHold ? 1.0f : 1.0f - (wp_time - kWpIn - kWpHold) / kWpOut;
+			const float wp_wide = (wp_vp->Size.x + wp_vp->Size.y) * 2.0f; // 고리 바깥을 화면 끝까지 덮는 두께
+			wp_fg->AddCircle(wp_c, wp_r + wp_wide * 0.5f, IM_COL32(0, 0, 0, static_cast<int>(175.0f * wp_fade)), 96, wp_wide);
+			wp_fg->AddCircle(wp_c, wp_r, sherbet::with_alpha(wp_t.accent, static_cast<ImU32>(255.0f * wp_fade)), 96, 5.0f);
+		}
+		else
+		{
+			// 그 뒤로는 표시 둘레에서 고리가 잔잔하게 퍼져 나간다 — 옮기다가도 어디 있는지 놓치지 않게.
+			const float wp_p = fmodf(wp_time, 1.6f) / 1.6f;
+			wp_fg->AddCircle(wp_c, wp_r1 + 22.0f * wp_p, sherbet::with_alpha(wp_t.accent, static_cast<ImU32>(200.0f * (1.0f - wp_p))), 64, 2.5f);
+		}
+
+		// 안내 — 표시 바로 아래(자리가 없으면 위)에 큰 글씨로 한 줄. 표시를 끌면 같이 따라간다.
+		static const char *const kWpTitle =
+			"\xEC\x9D\xB4\xEA\xB1\xB8 \xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90 \xEB\xB2\x84\xED\x8A\xBC \xEC\x9C\x84\xEB\xA1\x9C \xEC\x98\xAE\xEA\xB2\xA8 \xEC\xA3\xBC\xEC\x84\xB8\xEC\x9A\x94!"; // "이걸 귓속말 버튼 위로 옮겨 주세요!"
+		static const char *const kWpSub =
+			"\xEB\xAA\xA8\xEC\x84\x9C\xEB\xA6\xAC\xEB\xA5\xBC \xEB\x81\x8C\xEB\xA9\xB4 \xED\x81\xAC\xEA\xB8\xB0\xEB\xA5\xBC \xEB\xA7\x9E\xEC\xB6\x9C \xEC\x88\x98 \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94"; // "모서리를 끌면 크기를 맞출 수 있어요"
+		static const char *const kWpHelp =
+			"\xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90 \xEB\xB2\x84\xED\x8A\xBC\xEC\x9D\xB4 \xEC\x95\x88 \xEB\xB3\xB4\xEC\x9D\xB4\xEB\xA9\xB4 \xEC\xB7\xA8\xEC\x86\x8C\xED\x95\x98\xEA\xB3\xA0, \xEA\xB2\x8C\xEC\x9E\x84\xEC\x97\x90\xEC\x84\x9C \xEC\xB1\x84\xED\x8C\x85(T)\xEC\x9D\x84 \xEC\x97\xB0 \xEB\x8B\xA4\xEC\x9D\x8C \xEB\x8B\xA4\xEC\x8B\x9C \xEB\x88\x8C\xEB\x9F\xAC \xEC\xA3\xBC\xEC\x84\xB8\xEC\x9A\x94"; // "귓속말 버튼이 안 보이면 취소하고, 게임에서 채팅(T)을 연 다음 다시 눌러 주세요"
+		ImFont *const wp_font = ImGui::GetFont();
+		const float wp_ts = _imgui_context->Style.FontSizeBase * 2.2f;  // 상수 배율 — 동적 아틀라스 재굽기 방지
+		const float wp_ss = _imgui_context->Style.FontSizeBase * 1.15f;
+		const ImVec2 wp_tsz = _sherbet_title_font->CalcTextSizeA(wp_ts, FLT_MAX, 0.0f, kWpTitle);
+		const ImVec2 wp_ssz = wp_font->CalcTextSizeA(wp_ss, FLT_MAX, 0.0f, kWpSub);
+		const float wp_box_w = ImMax(wp_tsz.x, wp_ssz.x) + 40.0f, wp_box_h = wp_tsz.y + wp_ssz.y + 28.0f;
+		const float wp_btn_h = ImGui::GetFrameHeight() + 28.0f; // 아래 버튼 줄 자리
+		const float wp_bx = ImClamp(wp_c.x - wp_box_w * 0.5f, wp_vp->Pos.x + 8.0f, ImMax(wp_vp->Pos.x + 8.0f, wp_vp->Pos.x + wp_vp->Size.x - wp_box_w - 8.0f));
+		float wp_by = wp_p0.y + wp_sz.y + 26.0f;
+		if (wp_by + wp_box_h + wp_btn_h > wp_vp->Pos.y + wp_vp->Size.y - 8.0f)
+			wp_by = wp_p0.y - 26.0f - wp_box_h - wp_btn_h;
+		wp_fg->AddRectFilled(ImVec2(wp_bx, wp_by), ImVec2(wp_bx + wp_box_w, wp_by + wp_box_h), IM_COL32(20, 22, 28, 235), 14.0f);
+		wp_fg->AddText(_sherbet_title_font, wp_ts, ImVec2(wp_bx + (wp_box_w - wp_tsz.x) * 0.5f, wp_by + 10.0f), IM_COL32(255, 255, 255, 255), kWpTitle);
+		wp_fg->AddText(wp_font, wp_ss, ImVec2(wp_bx + (wp_box_w - wp_ssz.x) * 0.5f, wp_by + 16.0f + wp_tsz.y), IM_COL32(200, 206, 220, 255), kWpSub);
+		{
+			const float wp_hs = _imgui_context->Style.FontSizeBase * 1.2f;
+			const ImVec2 wp_hsz = _sherbet_title_font->CalcTextSizeA(wp_hs, FLT_MAX, 0.0f, kWpHelp);
+			const ImVec2 wp_hp(wp_vp->Pos.x + (wp_vp->Size.x - wp_hsz.x) * 0.5f, wp_vp->Pos.y + wp_vp->Size.y * 0.06f);
+			wp_fg->AddRectFilled(ImVec2(wp_hp.x - 16.0f, wp_hp.y - 9.0f), ImVec2(wp_hp.x + wp_hsz.x + 16.0f, wp_hp.y + wp_hsz.y + 9.0f), IM_COL32(20, 22, 28, 225), 12.0f);
+			wp_fg->AddText(_sherbet_title_font, wp_hs, wp_hp, IM_COL32(235, 240, 250, 255), kWpHelp);
+		}
+
+		// [완료] [취소] — 안내 바로 아래. Esc 도 취소다.
+		sherbet::apply_style(_imgui_context->Style, wp_t);
+		ImGui::SetNextWindowPos(ImVec2(wp_bx + wp_box_w * 0.5f, wp_by + wp_box_h + 8.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+		ImGui::Begin("##sherbet_whisper_btns", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+			ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoFocusOnAppearing);
+		const bool wp_ok = sherbet::pill_button(ICON_FK_OK "  " "\xEC\x99\x84\xEB\xA3\x8C##wp_ok", true); // "완료"
+		ImGui::SameLine();
+		const bool wp_cancel = sherbet::pill_button("\xEC\xB7\xA8\xEC\x86\x8C##wp_cancel", false) || ImGui::IsKeyPressed(ImGuiKey_Escape); // "취소"
+		ImGui::End();
+
+		if (wp_ok && wp_vp->Size.x > 1.0f && wp_vp->Size.y > 1.0f)
+		{
+			_sherbet_ime_whisper_area[0] = ImClamp((wp_p0.x - wp_vp->Pos.x) / wp_vp->Size.x, 0.0f, 1.0f);
+			_sherbet_ime_whisper_area[1] = ImClamp((wp_p0.y - wp_vp->Pos.y) / wp_vp->Size.y, 0.0f, 1.0f);
+			_sherbet_ime_whisper_area[2] = ImClamp(wp_sz.x / wp_vp->Size.x, 0.0f, 1.0f);
+			_sherbet_ime_whisper_area[3] = ImClamp(wp_sz.y / wp_vp->Size.y, 0.0f, 1.0f);
+			_sherbet_ime_whisper_on = true;
+			_sherbet_ime_whisper_placing = false;
+			save_config();
+		}
+		else if (wp_cancel)
+		{
+			_sherbet_ime_whisper_placing = false;
 		}
 	}
 
@@ -2725,12 +2885,13 @@ void reshade::runtime::draw_gui()
 	//    계속 막힌다(오발 없음). 나가는 길은 우클릭/Esc 이며 안내를 화면에 띄운다.
 	// SHERBET: 사이드공지 단축키로 연 오버레이는 큰 메뉴 대신 작은 창 하나만 그린다.
 	// 오버레이는 그대로 열려 있어서 게임 입력 막기·마우스 커서·Esc 가 큰 메뉴 때와 똑같이 동작한다.
-	if (_show_overlay && !_sherbet_mag_picking && _sherbet_side_quick)
+	// 귓속말 버튼 자리를 잡는 동안에도 같은 이유로 큰 메뉴를 숨긴다(버튼이 메뉴 밑에 있을 수 있다).
+	if (_show_overlay && !_sherbet_mag_picking && !_sherbet_ime_whisper_placing && _sherbet_side_quick)
 	{
 		sherbet::apply_style(_imgui_context->Style, sherbet::active_theme());
 		sherbet_draw_side_quick();
 	}
-	else if ((_show_overlay || sherbet_ghost) && !_sherbet_mag_picking)
+	else if ((_show_overlay || sherbet_ghost) && !_sherbet_mag_picking && !_sherbet_ime_whisper_placing)
 	{
 		const ImGuiViewport *const viewport = ImGui::GetMainViewport();
 		if (sherbet_ghost)
@@ -7559,6 +7720,31 @@ void reshade::runtime::draw_gui_settings()
 				modified = true;
 			}
 			sherbet_hint("\xEB\xA9\x94\xEB\x89\xB4\xEB\xA5\xBC \xEC\x97\xB0 \xEC\xB1\x84\xEB\xA1\x9C \xED\x99\x94\xEB\xA9\xB4\xEC\x9D\x98 \xED\x95\x9C\xEA\xB8\x80/\xEC\x98\x81\xEB\xAC\xB8 \xED\x91\x9C\xEC\x8B\x9C\xEB\xA5\xBC \xEB\x81\x8C\xEC\x96\xB4\xEC\x84\x9C \xEC\x9B\x90\xED\x95\x98\xEB\x8A\x94 \xEA\xB3\xB3\xEC\x9C\xBC\xEB\xA1\x9C \xEC\x98\xAE\xEA\xB8\xB8 \xEC\x88\x98 \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94."); // "메뉴를 연 채로 화면의 한글/영문 표시를 끌어서 원하는 곳으로 옮길 수 있어요."
+		}
+
+		// 귓속말 — 채팅을 연 뒤 마우스로 여는 창. Enter 로 보내도 안 닫혀서, 그 창에서는 Enter 에도 한글을 유지한다.
+		// 리쉐이드는 게임 화면을 못 읽으므로 귓속말 버튼 자리를 한 번 잡아 둔다(표시를 끌어다 놓는 화면).
+		{
+			const bool whisper_set = _sherbet_ime_whisper_area[2] > 0.0f && _sherbet_ime_whisper_area[3] > 0.0f;
+			bool whisper_place = false;
+			if (ImGui::Checkbox("\xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90 \xEC\xB0\xBD\xEC\x97\x90\xEC\x84\x9C\xEB\x8A\x94 Enter \xEB\xA5\xBC \xEB\x88\x8C\xEB\x9F\xAC\xEB\x8F\x84 \xED\x95\x9C\xEA\xB8\x80 \xEC\x9C\xA0\xEC\xA7\x80##ime_whisper", &_sherbet_ime_whisper_on)) // "귓속말 창에서는 Enter 를 눌러도 한글 유지"
+			{
+				whisper_place = _sherbet_ime_whisper_on && !whisper_set; // 처음 켰으면 바로 자리부터 잡는다
+				modified = true;
+			}
+			if (_sherbet_ime_whisper_on)
+			{
+				ImGui::SameLine();
+				whisper_place |= sherbet::pill_button(ICON_FK_COMMENT "  " "\xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90 \xEB\xB2\x84\xED\x8A\xBC \xEC\x9E\x90\xEB\xA6\xAC \xEC\x9E\xA1\xEA\xB8\xB0##ime_whisper_place", false); // "귓속말 버튼 자리 잡기"
+				sherbet_hint(whisper_set
+					? "\xEC\xB1\x84\xED\x8C\x85(T)\xEC\x9D\x84 \xEC\x97\xB0 \xEB\x92\xA4 \xEC\x9E\xA1\xEC\x95\x84 \xEB\x91\x94 \xEC\x9E\x90\xEB\xA6\xAC(\xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90 \xEB\xB2\x84\xED\x8A\xBC)\xEB\xA5\xBC \xEB\x88\x84\xEB\xA5\xB4\xEB\xA9\xB4 \xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90\xEB\xA1\x9C \xEB\xB4\x90\xEC\x9A\x94. \xEA\xB7\xB8 \xEC\xB0\xBD\xEC\x97\x90\xEC\x84\x9C\xEB\x8A\x94 Enter \xEB\xA1\x9C \xEB\xB3\xB4\xEB\x82\xB4\xEB\x8F\x84 \xED\x95\x9C\xEA\xB8\x80 \xEA\xB7\xB8\xEB\x8C\x80\xEB\xA1\x9C\xEC\x98\x88\xEC\x9A\x94. Esc \xEB\xA1\x9C \xEB\x8B\xAB\xEA\xB1\xB0\xEB\x82\x98, \xEB\x8B\xAB\xEA\xB3\xA0 \xEB\x82\x98\xEC\x84\x9C \xEC\x9B\x80\xEC\xA7\x81\xEC\x9D\xB4\xEB\xA9\xB4 \xEC\x98\x81\xEB\xAC\xB8\xEC\x9C\xBC\xEB\xA1\x9C \xEB\x8F\x8C\xEC\x95\x84\xEA\xB0\x80\xEC\x9A\x94." // "채팅(T)을 연 뒤 잡아 둔 자리(귓속말 버튼)를 누르면 귓속말로 봐요. 그 창에서는 Enter 로 보내도 한글 그대로예요. Esc 로 닫거나, 닫고 나서 움직이면 영문으로 돌아가요."
+					: "\xEC\x95\x84\xEC\xA7\x81 \xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90 \xEB\xB2\x84\xED\x8A\xBC \xEC\x9E\x90\xEB\xA6\xAC\xEB\xA5\xBC \xEC\x95\x88 \xEC\x9E\xA1\xEC\x95\x98\xEC\x96\xB4\xEC\x9A\x94. \xEA\xB2\x8C\xEC\x9E\x84\xEC\x97\x90\xEC\x84\x9C \xEC\xB1\x84\xED\x8C\x85(T)\xEC\x9D\x84 \xEC\x97\xB4\xEC\x96\xB4 \xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90 \xEB\xB2\x84\xED\x8A\xBC\xEC\x9D\xB4 \xEB\xB3\xB4\xEC\x9D\xB4\xEA\xB2\x8C \xED\x95\x9C \xEB\x92\xA4 [\xEA\xB7\x93\xEC\x86\x8D\xEB\xA7\x90 \xEB\xB2\x84\xED\x8A\xBC \xEC\x9E\x90\xEB\xA6\xAC \xEC\x9E\xA1\xEA\xB8\xB0]\xEB\xA5\xBC \xEB\x88\x8C\xEB\x9F\xAC \xEC\xA3\xBC\xEC\x84\xB8\xEC\x9A\x94."); // "아직 귓속말 버튼 자리를 안 잡았어요. 게임에서 채팅(T)을 열어 귓속말 버튼이 보이게 한 뒤 [귓속말 버튼 자리 잡기]를 눌러 주세요."
+			}
+			if (whisper_place)
+			{
+				_sherbet_ime_whisper_placing = true;
+				_sherbet_ime_whisper_intro = 0.0f;
+			}
 		}
 		if (_input != nullptr)
 		{

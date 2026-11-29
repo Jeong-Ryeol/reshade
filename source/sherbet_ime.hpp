@@ -58,7 +58,53 @@ namespace sherbet
 			bool shift_down = false;
 			bool alt_down = false;
 			bool alt_shift = false;          // Shift+Alt 를 같이 눌렀다 — 떼면 영문으로
+			bool whisper = false;            // 귓속말 창에서 치는 중 — Enter 로 보내도 창이 안 닫히니 한글 그대로
 		};
+
+		// ── 귓속말 ───────────────────────────────────────────────────────────
+		// 귓속말 창은 채팅을 연 뒤 **마우스로** 여는 창이고, Enter 로 보내도 닫히지 않는다. 그래서 Enter 를
+		// 채팅 끝으로 보면 두 번째 귓속말부터 영문으로 쳐진다(구매자 신고).
+		// 리쉐이드는 게임 화면을 못 읽는다 — 사용자가 귓속말 버튼 자리를 한 번 정해 두고, 그 자리를 누르면
+		// 귓속말이 시작된 것으로 본다. 끝은 Esc, 또는 이동 키를 길게 누르는 것(아래 moved_out_of_whisper).
+		//
+		// ⚠️ 클릭은 **채팅이 열려 있을 때만** 센다. 게임 중 사격 클릭이 우연히 그 자리에 걸려 한글이 되면
+		//    무빙이 밀린다 — 이 기능이 막으려는 바로 그 증상이다.
+		inline action on_click(state &st, bool enabled, bool korean_on_chat, bool in_whisper_area, bool overlay_blocking)
+		{
+			if (!enabled || overlay_blocking || !in_whisper_area || !st.chat_open)
+				return action::none;
+			st.whisper = true;
+			return korean_on_chat ? action::to_korean : action::none;
+		}
+
+		// 귓속말 창을 마우스(X 버튼)로 닫으면 Esc 도 Enter 도 오지 않는다. 그대로 두면 한글인 채 게임으로
+		// 돌아가 무빙이 밀린다. **이동 키 하나를 kMoveHoldSeconds 넘게 누르고 있으면** 타자가 아니라 무빙이다
+		// (타자는 한 글자에 0.1초 안팎) → 귓속말이 끝난 것으로 보고 영문으로 돌린다.
+		// 키마다 따로 잰다 — 'ㅇㄴㅇ' 처럼 이동 키 자리 글자를 이어 치면 누름이 겹쳐 하나로 보이기 때문이다.
+		constexpr double kMoveHoldSeconds = 0.3;
+		constexpr int kMoveKeys = 4;
+		struct move_hold
+		{
+			double since[kMoveKeys] = { -1.0, -1.0, -1.0, -1.0 }; // 그 키를 누르기 시작한 시각. 음수 = 안 누르는 중
+		};
+		// 시각은 호출자가 넣는다(단조 시계, 초). down[i] = i 번째 이동 키가 지금 눌려 있는가.
+		inline bool moved_out_of_whisper(move_hold &h, double now, bool whisper, const bool down[kMoveKeys])
+		{
+			bool moved = false;
+			for (int i = 0; i < kMoveKeys; ++i)
+			{
+				if (!whisper || !down[i])
+				{
+					h.since[i] = -1.0;
+					continue;
+				}
+				if (h.since[i] < 0.0)
+					h.since[i] = now;
+				if (now - h.since[i] >= kMoveHoldSeconds)
+					moved = true;
+			}
+			return moved;
+		}
 
 		// Shift·Alt 상태를 따라간다. 막혀 있어도(메뉴) 따라가야 떼기를 놓쳐 눌린 채 남지 않는다.
 		// ⚠️ Shift+Alt 는 윈도우 기본 자판 전환 단축키(왼쪽 Alt+Shift)다. 영어 자판을 같이 깔아 둔 사람은
@@ -106,10 +152,14 @@ namespace sherbet
 			{
 				st.chat_open = false;
 				st.english_on_release = false;
+				st.whisper = false;
 			}
+			if (vk == kVkReturn && st.whisper)
+				return action::none; // 귓속말 창은 Enter 로 보내도 안 닫힌다 — 다음 귓속말도 한글로
 			if (vk == kVkReturn || vk == kVkEscape)
 			{
 				st.chat_open = false;
+				st.whisper = false;
 				st.english_on_release = true;
 				return english_requested ? action::to_english : action::none;
 			}
@@ -126,6 +176,7 @@ namespace sherbet
 				{
 					// F9 로 연 이모트 창을 F9 로 다시 닫았다 — 바로 영문(누를 때. 뗄 때까지 기다릴 이유가 없다)
 					st.chat_open = false;
+					st.whisper = false;
 					st.english_on_release = false;
 					return action::to_english;
 				}
