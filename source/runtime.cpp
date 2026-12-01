@@ -3120,6 +3120,9 @@ void reshade::runtime::load_textures(size_t effect_index)
 		{
 			log::message(log::level::error, "Source '%s' for texture '%s' was not found in any of the texture search paths!", source_path.u8string().c_str(), tex.unique_name.c_str());
 			_last_reload_successful = false;
+#if RESHADE_GUI
+			_sherbet_tex_load_failed = true; // SHERBET: 효과별로 가를 수 없는 실패 - 빨간 오류 유지
+#endif
 			continue;
 		}
 
@@ -3142,6 +3145,9 @@ void reshade::runtime::load_textures(size_t effect_index)
 				{
 					log::message(log::level::error, "Source '%s' for texture '%s' is a Cube LUT file, which can only be loaded into textures with a floating-point format!", source_path.u8string().c_str(), tex.unique_name.c_str());
 					_last_reload_successful = false;
+#if RESHADE_GUI
+			_sherbet_tex_load_failed = true; // SHERBET: 효과별로 가를 수 없는 실패 - 빨간 오류 유지
+#endif
 					continue;
 				}
 
@@ -3245,6 +3251,9 @@ void reshade::runtime::load_textures(size_t effect_index)
 		{
 			log::message(log::level::error, "Failed to load '%s' for texture '%s'!", source_path.u8string().c_str(), tex.unique_name.c_str());
 			_last_reload_successful = false;
+#if RESHADE_GUI
+			_sherbet_tex_load_failed = true; // SHERBET: 효과별로 가를 수 없는 실패 - 빨간 오류 유지
+#endif
 			continue;
 		}
 
@@ -3275,6 +3284,9 @@ void reshade::runtime::load_textures(size_t effect_index)
 		default:
 			log::message(log::level::error, "Texture upload is not supported for format %d of texture '%s'!", static_cast<int>(tex.format), tex.unique_name.c_str());
 			_last_reload_successful = false;
+#if RESHADE_GUI
+			_sherbet_tex_load_failed = true; // SHERBET: 효과별로 가를 수 없는 실패 - 빨간 오류 유지
+#endif
 			stbi_image_free(pixels);
 			continue;
 		}
@@ -3662,6 +3674,7 @@ void reshade::runtime::reload_effects(bool force_load_all)
 	_preset_is_modified = false;
 	_show_splash = true; // Always show splash bar when reloading everything
 	_reload_count++;
+	_sherbet_tex_load_failed = false; // SHERBET: 텍스처 원본 실패 표시도 같이 비운다(아래 load_textures 가 다시 세운다)
 #endif
 	_last_reload_successful = true;
 

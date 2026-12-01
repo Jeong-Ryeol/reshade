@@ -75,6 +75,18 @@ static void test_decide() {
 	assert(decide(down, none, 1000, 86400) == gate::locked);
 }
 
+// 토큰 가운데 조각에서 계정 id·표시이름을 읽는다(서버는 한글을 유니코드 이스케이프로 보낸다 — 이모지는 서로게이트 쌍).
+static void test_token_claim() {
+	const std::string jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiaHdpZCI6IngiLCJuYW1lIjoiXHVjODE1XHViODJjIFx1ZDgzZFx1ZGUwMCIsImlhdCI6MX0.sig";
+	assert(token_claim(jwt, "sub") == "1234567890");
+	assert(token_claim(jwt, "name") == "\xEC\xA0\x95\xEB\xA0\xAC \xF0\x9F\x98\x80"); // "정렬 😀"
+	assert(token_claim(jwt, "iat").empty());    // 숫자는 문자열 클레임이 아니다
+	assert(token_claim(jwt, "missing").empty());
+	assert(token_claim("not-a-jwt", "sub").empty());
+	assert(token_claim("", "sub").empty());
+	assert(token_claim("a.!!!.b", "sub").empty()); // 깨진 base64
+}
+
 int main() {
 	test_parse_start();
 	test_parse_poll();
@@ -82,6 +94,7 @@ int main() {
 	test_cache_roundtrip();
 	test_grace();
 	test_decide();
+	test_token_claim();
 	std::printf("sherbet_auth_core parsing: ALL PASS\n");
 	return 0;
 }

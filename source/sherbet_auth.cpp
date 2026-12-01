@@ -121,6 +121,14 @@ void sherbet::auth::controller::init(const std::string &config_dir_utf8)
 			g = decide(vr, _cache, now_unix(), 86400);
 			if (vr.ok) { _cache.last_verified_unix = now_unix(); _pending_save = true; _owner_name = vr.name; }
 		}
+		// SHERBET: 서버에 못 닿아서 잠겼으면 로그인 화면에 이유를 적는다(티켓 A8 — "연결 실패" 만 보고 재설치까지 했다).
+		// 윈도우 판정은 락 밖에서 묻는다(COM 호출).
+		if (g != gate::authed && sherbet::netdiag::unreachable(status))
+		{
+			const char *why = sherbet::netdiag::failure_text(status, sherbet::http::internet_state());
+			std::lock_guard<std::mutex> lk(_mtx);
+			_status = why;
+		}
 		_authed = (g == gate::authed);
 		_worker_done = true;
 	});
@@ -177,7 +185,11 @@ void sherbet::auth::controller::begin_login()
 		const int sstatus = sherbet::http::post_json(kHost, kStartPath, sbody, sresp, nullptr);
 		const start_result sr = parse_start(sresp);
 		if (sstatus == 0 || !sr.ok) {
-			{ std::lock_guard<std::mutex> lk(_mtx); _status = "\xEC\x97\xB0\xEA\xB2\xB0 \xEC\x8B\xA4\xED\x8C\xA8"; } // "연결 실패"
+			// SHERBET: 서버에 못 닿았으면 인터넷 문제인지 서버 점검인지 가려서 말한다(sherbet_netdiag.hpp). 닿았는데 응답이 이상하면 예전 문구.
+			const char *why = sherbet::netdiag::unreachable(sstatus)
+				? sherbet::netdiag::failure_text(sstatus, sherbet::http::internet_state())
+				: "\xEC\x97\xB0\xEA\xB2\xB0 \xEC\x8B\xA4\xED\x8C\xA8"; // "연결 실패"
+			{ std::lock_guard<std::mutex> lk(_mtx); _status = why; }
 			_login_active = false; _worker_done = true; return;
 		}
 		// 2) 브라우저 열기
@@ -277,7 +289,16 @@ void sherbet::auth::controller::begin_fetch_content()
 	join_content_worker();
 	_content_worker = std::thread([this, bearer]() {
 		std::string body;
-		if (sherbet::content::fetch(bearer, _config_dir, body) && !body.empty()) {
+		int fetch_status = 0;
+		const bool fetched = sherbet::content::fetch(bearer, _config_dir, body, &fetch_status) && !body.empty();
+		{
+			// SHERBET: 서버에 못 닿았으면 버튼 밑에 이유 한 줄(sherbet_netdiag.hpp). 서버가 답했으면(401 등) 예전처럼 조용히.
+			const char *why = (!fetched && sherbet::netdiag::unreachable(fetch_status))
+				? sherbet::netdiag::failure_text(fetch_status, sherbet::http::internet_state()) : nullptr;
+			std::lock_guard<std::mutex> lk(_mtx);
+			_content_error = why != nullptr ? why : "";
+		}
+		if (fetched) {
 			// 프리셋/이펙트 파일 다운로드(순수 계산으로 대상 산출 → 각 다운로드)
 			const auto targets = sherbet::content_download_targets(
 				body, _config_dir + "/Sherbet-Presets", _config_dir + "/Sherbet-Fx");
@@ -304,4 +325,41 @@ void sherbet::auth::controller::begin_fetch_content()
 bool sherbet::auth::controller::take_files_changed()
 {
 	return _content_files_changed.exchange(false);
+}
+
+std::string sherbet::auth::controller::account_id() const
+{
+	std::lock_guard<std::mutex> lk(_mtx);
+	return token_claim(_cache.token, "sub");
+}
+
+std::string sherbet::auth::controller::account_name() const
+{
+	std::lock_guard<std::mutex> lk(_mtx);
+	if (!_owner_name.empty())
+		return _owner_name;
+	return token_claim(_cache.token, "name"); // 서버에 못 닿았거나(오프라인 허용) verify 가 거절했을 때도 누구로 로그인했었는지는 안다
+}
+
+size_t sherbet::auth::controller::count_missing_content(bool &have_cache) const
+{
+	std::string body;
+	have_cache = sherbet::content::load_cached(_config_dir, body) && !body.empty();
+	if (!have_cache)
+		return 0;
+	// 불러오기 워커와 **같은 목록·같은 '이미 있음' 판정**을 쓴다 — 다르면 자동 불러오기가 받을 게 없는데 돌거나 그 반대가 된다.
+	size_t missing = 0;
+	for (const auto &t : sherbet::content_download_targets(body, _config_dir + "/Sherbet-Presets", _config_dir + "/Sherbet-Fx"))
+	{
+		std::error_code ec;
+		if (!std::filesystem::exists(std::filesystem::u8path(t.dest_path), ec))
+			++missing;
+	}
+	return missing;
+}
+
+std::string sherbet::auth::controller::content_error() const
+{
+	std::lock_guard<std::mutex> lk(_mtx);
+	return _content_error;
 }

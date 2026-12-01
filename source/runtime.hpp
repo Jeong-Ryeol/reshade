@@ -23,6 +23,8 @@
 #include "sherbet_engine.hpp"
 #include "sherbet_magpreset.hpp"
 #include "sherbet_sidenotice.hpp"
+#include "sherbet_bganim.hpp"
+#include "sherbet_layout.hpp"
 #include <array>
 #include "sherbet_ime.hpp"
 #include <atomic>
@@ -477,6 +479,9 @@ namespace reshade
 		float _sherbet_bg_dim = 0.5f;            // 가독성용 어두운 스크림 강도 0..1
 		bool _sherbet_bg_dirty = false;          // 이미지 재로딩 필요(선택 변경/디바이스 리셋 후)
 		int _sherbet_bg_load = 0;                // 0=미시도 1=성공 2=실패 (위와 같은 이유)
+		std::shared_ptr<sherbet::bganim::shared> _sherbet_bg_anim; // GIF 배경 — 풀어 둔 장면(RAM). 텍스처는 위 하나만 쓴다
+		bool _sherbet_bg_reload = false;         // 새로고침 — 같은 GIF 라도 다시 푼다(디바이스 리셋은 풀어 둔 것을 다시 쓴다)
+		float _sherbet_bg_draw[2] = { 0.0f, 0.0f }; // 배경이 그려지는 창 크기(px) — GIF 를 몇 px 로 풀지 정한다(sherbet_bganim.hpp target_size)
 
 		// SHERBET: 일일 알림(기본 밤 11:50). 게임 안에서 보여야 의미가 있다 — RP 는 알트탭이
 		// 곧 죽음이라 창 밖 알림은 아무도 못 본다.
@@ -506,7 +511,7 @@ namespace reshade
 		// SHERBET: 남은 시간 표시 — 자리비움 경고·다음 광고 알림까지 남은 시간을 게임 중에 작은 알약으로 계속 보여 준다.
 		bool _sherbet_ad_show = true;
 		bool _sherbet_afk_show = true;
-		float _sherbet_timer_pos[2] = { 0.5f, 0.05f }; // 화면 비율(0=왼쪽/위, 1=오른쪽/아래). 메뉴 연 채로 끌어서 옮긴다
+		float _sherbet_timer_pos[2] = { sherbet::layout::kTimerX, sherbet::layout::kTimerY }; // 화면 비율(0=왼쪽/위, 1=오른쪽/아래). 메뉴 연 채로 끌어서 옮긴다
 
 		// SHERBET: 한글 키밀림 방지 — 평소엔 영문, 채팅 키(보통 T)면 한글, Enter·Esc 면 영문(sherbet_ime.hpp).
 		// 실제 전환은 input 이 창 스레드에서 한다. 이 값들은 draw_gui() 앞부분(early-out 위)에서 매 프레임 넘긴다.
@@ -517,7 +522,7 @@ namespace reshade
 		int _sherbet_ime_key_rows = 4; // 설정 카드에 보이는 칸 수(빈칸 포함). 불러올 때 키 개수로 맞춘다
 		// 화면 위쪽 가운데 작은 '한글/영문' 표시. ⚠️ 켜져 있으면 draw_gui() early-out 면제(게임 중에 보여야 한다).
 		bool _sherbet_ime_show = true;
-		float _sherbet_ime_pos[2] = { 0.5f, 0.012f }; // 화면 비율(0=왼쪽/위, 1=오른쪽/아래). 메뉴 연 채로 끌어서 옮긴다
+		float _sherbet_ime_pos[2] = { sherbet::layout::kImeX, sherbet::layout::kImeY }; // 화면 비율(0=왼쪽/위, 1=오른쪽/아래). 메뉴 연 채로 끌어서 옮긴다
 		int _sherbet_ime_last_mode = -1;   // 바뀐 순간을 알아채 잠깐 또렷하게 하려고
 		float _sherbet_ime_flash = 0.0f;   // 1 → 0 으로 가라앉는다
 		bool _sherbet_ime_was_fg = false;  // 게임 창이 앞에 있었는지 — 다른 프로그램에서 돌아온 순간을 잡는다
@@ -539,7 +544,7 @@ namespace reshade
 		int _sherbet_side_delay_ms = sherbet::sidenotice::kDefaultChatDelayMs; // 채팅 키 → 붙여넣기 사이(채팅창 열리는 시간)
 		unsigned int _sherbet_side_chat_key[4] = { 'T', 0, 0, 0 }; // 사이드공지를 칠 채팅창을 여는 키(일반 채팅)
 		bool _sherbet_side_quick = false;  // 지금 오버레이가 작은 사이드공지 창 모드인가
-		float _sherbet_side_pos[2] = { 0.5f, 0.2f }; // 작은 창 위치(화면 비율: 가운데 x, 위쪽 y). 끌어서 옮긴다
+		float _sherbet_side_pos[2] = { sherbet::layout::kSideX, sherbet::layout::kSideY }; // 작은 창 위치(화면 비율: 가운데 x, 위쪽 y). 끌어서 옮긴다
 		bool _sherbet_side_pos_dirty = false;        // 끌고 있었다 — 놓으면 저장
 		bool _sherbet_side_focus = false;  // 다음 프레임에 입력칸으로 키보드 포커스
 		bool _sherbet_side_close = false;  // 다음 프레임에 오버레이를 닫는다(창 안에서 바로 못 닫는다)
@@ -579,7 +584,7 @@ namespace reshade
 		bool _sherbet_mag_picking = false;      // 영역 잡는 중
 		float _sherbet_mag_drag[2] = { 0, 0 };  // 드래그 시작점(정규화)
 		sherbet::mag::rect _sherbet_mag_rect;   // 잡은 영역(정규화)
-		float _sherbet_mag_anchor[2] = { 0.5f, 0.30f }; // 확대창 **중심** 위치(정규화)
+		float _sherbet_mag_anchor[2] = { sherbet::layout::kMagX, sherbet::layout::kMagY }; // 확대창 **중심** 위치(정규화)
 		float _sherbet_mag_zoom = 3.0f;
 		float _sherbet_mag_opacity = 1.0f;
 		int _sherbet_mag_cap_res[2] = { 0, 0 };  // 영역을 잡을 당시 해상도(바뀌면 안내)
@@ -750,6 +755,18 @@ namespace reshade
 		bool _sherbet_auth_was_locked = false; // 인증 잠금 상태였는지(잠금→인증 전환 시 최초-로드 원샷 재무장용)
 		bool _sherbet_content_was_active = false; // 직전 프레임 콘텐츠 페치 진행중이었는지(완료 엣지 감지용)
 		float _sherbet_content_done_timer = 0.0f; // "불러오기 완료" 배너 남은 표시 시간(초)
+		// SHERBET: 산 것을 못 쓰고 있다는 알림(sherbet_nudge.hpp). 둘 다 config 에 남긴다.
+		std::string _sherbet_off_dismissed;    // [괜찮아요] 를 누른 유료 기능 id 목록(쉼표)
+		std::string _sherbet_autofetch_done;   // 자동 내 전용 불러오기를 한 번 해 본 계정(sub) 목록(쉼표)
+		std::string _sherbet_autofetch_seen;   // 이번 실행에서 판정을 마친 계정 — 같은 계정은 다시 보지 않는다(디스크를 매 프레임 뒤지지 않게)
+
+		// SHERBET: 효과 로드 실패를 빨간 오류로 띄울지(sherbet_fxinfo.hpp). 지금 프리셋이 안 쓰는 효과의
+		// 컴파일 실패는 흐리게만 보여 준다. 텍스처 원본 읽기 실패는 효과별로 가를 수 없어 예전처럼 빨갛게 둔다.
+		std::atomic<bool> _sherbet_tex_load_failed = false; // 로드 스레드가 세운다(_last_reload_successful 과 같은 이유로 atomic)
+		size_t _sherbet_fxerr_key_reload = static_cast<size_t>(-1), _sherbet_fxerr_key_failed = 0;
+		std::filesystem::path _sherbet_fxerr_key_preset;
+		bool _sherbet_fxerr_matter = true;
+		std::vector<std::string> _sherbet_fxerr_techniques; // 판정에 쓴 프리셋 Techniques= (목록 흐림 표시에 다시 쓴다)
 
 		api::state_block _app_state = {};
 		#pragma endregion
@@ -872,6 +889,10 @@ namespace reshade
 		// SHERBET: 「내 전용 불러오기」 버튼. 「마켓」 탭 세 세그먼트와 「홈」 탭 프리셋 줄이 공용한다
 		// (/content/me 하나로 테마·프리셋·조준점이 전부 온다).
 		void draw_sherbet_fetch_button();
+		// SHERBET: 효과 로드 실패가 지금 프리셋과 상관있는가(빨간 오류를 띄울까). 결과는 리로드·프리셋이 바뀔 때만 다시 계산한다.
+		bool sherbet_fx_errors_matter();
+		void draw_sherbet_off_notice();   // 홈 맨 위 "<기능>을 구매했는데 꺼져 있어요"
+		void draw_gui_bgview();           // 배경 보기 탭(카드 없이 배경 + 아래 띠 하나)
 		// SHERBET: 「홈」 탭 최상단 프리셋 줄 — 서버가 내려준 프리셋을 알약으로 진열한다.
 		void draw_sherbet_preset_bar();
 		// SHERBET: 프리셋 전환 **공용 경로**. 「마켓」 카드와 「홈」 프리셋 줄이 둘 다 이걸 부른다.
@@ -884,6 +905,8 @@ namespace reshade
 		void draw_technique_editor();
 		void sherbet_load_crosshair(); // 선택된 커스텀 조준점 이미지를 텍스처로 로딩(파일 없으면 해제)
 		void sherbet_load_background(); // 선택된 커스텀 배경 이미지를 텍스처로 로딩(파일 없으면 해제)
+		void sherbet_bg_anim_tick();    // GIF 배경: 첫 장면 텍스처 만들기 + 바뀐 장만 올리기(메뉴를 그릴 때만 부른다)
+		void sherbet_bg_anim_release(); // GIF 배경: 풀기 멈추고 풀어 둔 장면 놓기
 
 		bool init_imgui_resources();
 		void render_imgui_draw_data(api::command_list *cmd_list, ImDrawData *draw_data, api::resource_view rtv);
@@ -942,7 +965,7 @@ namespace reshade
 		size_t _selected_technique = std::numeric_limits<size_t>::max();
 		unsigned int _tutorial_index = 0;
 		unsigned int _effects_expanded_state = 2;
-		float _variable_editor_height = 200.0f;
+		float _variable_editor_height = sherbet::layout::kVariableListHeight;
 		#pragma endregion
 
 		#pragma region Overlay Add-ons
@@ -961,8 +984,8 @@ namespace reshade
 		std::filesystem::path _file_selection_path;
 		float _fps_col[4] = { 1.0f, 1.0f, 0.784314f, 1.0f };
 		float _fps_scale = 1.0f;
-		float _sherbet_osd_x = 0.02f; // OSD 가로 위치 (0=왼쪽,1=오른쪽)
-		float _sherbet_osd_y = 0.02f; // OSD 세로 위치 (0=위,1=아래)
+		float _sherbet_osd_x = sherbet::layout::kOsdX; // OSD 가로 위치 (0=왼쪽,1=오른쪽)
+		float _sherbet_osd_y = sherbet::layout::kOsdY; // OSD 세로 위치 (0=위,1=아래)
 		bool _sherbet_osd_horizontal = false; // OSD 항목 가로 배치(끄면 세로 쌓기)
 		float _hdr_overlay_brightness = 203.f; // HDR reference white as per BT.2408
 		api::color_space _hdr_overlay_overwrite_color_space = api::color_space::unknown;

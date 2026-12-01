@@ -657,6 +657,7 @@
     <ClCompile Include="source\runtime.cpp" />
     <ClCompile Include="source\runtime_api.cpp" />
     <ClCompile Include="source\runtime_gui.cpp" />
+    <ClCompile Include="source\sherbet_bganim.cpp" />
     <ClCompile Include="source\runtime_gui_vr.cpp" />
     <ClCompile Include="source\runtime_manager.cpp" />
     <ClCompile Include="source\runtime_update_check.cpp" />
@@ -794,6 +795,7 @@
     <ClInclude Include="source\sherbet_crosshair.hpp" />
     <ClInclude Include="source\sherbet_adalarm.hpp" />
     <ClInclude Include="source\sherbet_afk.hpp" />
+    <ClInclude Include="source\sherbet_bganim.hpp" />
     <ClInclude Include="source\sherbet_addon_compat.hpp" />
     <ClInclude Include="source\sherbet_ime.hpp" />
     <ClInclude Include="source\sherbet_sidenotice.hpp" />

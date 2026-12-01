@@ -22,10 +22,12 @@ namespace
 	}
 }
 
-bool sherbet::content::fetch(const std::string &bearer, const std::string &config_dir_utf8, std::string &out_body)
+bool sherbet::content::fetch(const std::string &bearer, const std::string &config_dir_utf8, std::string &out_body, int *out_status)
 {
 	std::string resp;
 	const int status = sherbet::http::get(kHost, kContentPath, resp, bearer.empty() ? nullptr : bearer.c_str());
+	if (out_status != nullptr)
+		*out_status = status;
 	if (status != 200 || resp.empty())
 		return false;
 	out_body = resp;

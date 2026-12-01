@@ -5,6 +5,7 @@
 #pragma once
 #include <atomic>
 #include <string>
+#include "sherbet_netdiag.hpp"
 
 namespace sherbet
 {
@@ -44,6 +45,10 @@ namespace sherbet
 		// * on_chunk(ctx, received, total) 는 UI 진행률용. total 은 Content-Length, 없으면 expect_size,
 		//   둘 다 없으면 0. nullptr 가능. 워커 스레드에서 청크마다 불리므로 ImGui 를 만지면 안 된다.
 		// * cancel 은 청크마다 확인한다. true 가 되면 즉시 중단, dest 삭제, 0 반환. nullptr 가능.
+		// 윈도우가 지금 인터넷이 된다고 보는가(네트워크 목록 관리자 NLM). **네트워크 요청을 하나도 보내지 않는다** —
+		// 윈도우가 이미 알고 있는 값을 읽을 뿐이다. COM 을 쓰므로 워커 스레드에서 부른다. 못 물어보면 unknown.
+		sherbet::netdiag::internet internet_state();
+
 		int get_to_file(const wchar_t *host, const wchar_t *path, const wchar_t *dest,
 			unsigned long long expect_size,
 			void *ctx, void (*on_chunk)(void *, unsigned long long, unsigned long long),

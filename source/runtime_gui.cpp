@@ -25,6 +25,9 @@
 #include "sherbet_license.hpp"
 #include "sherbet_paid.hpp"
 #include "sherbet_addon_compat.hpp"
+#include "sherbet_bgview.hpp"
+#include "sherbet_nudge.hpp"
+#include "sherbet_fxinfo.hpp"
 #include <stb_image.h> // 커스텀 조준점 PNG 로딩
 #include <fstream>
 #include <iterator> // std::istreambuf_iterator (조준점 파일 읽기)
@@ -145,6 +148,7 @@ void reshade::runtime::init_gui()
 }
 void reshade::runtime::deinit_gui()
 {
+	sherbet_bg_anim_release(); // SHERBET: GIF 배경 풀기 스레드를 세운다(메뉴가 다시 안 그려지면 영영 기다린다)
 	ImGui::DestroyContext(_imgui_context);
 }
 
@@ -309,6 +313,20 @@ void reshade::runtime::build_font_atlas()
 		cfg.MergeMode = true;
 		cfg.PixelSnapH = true;
 		atlas->AddFontFromMemoryCompressedBase85TTF(FONT_ICON_BUFFER_NAME_FK, 0.0f, &cfg);
+
+		// SHERBET: 구매자가 고른 글꼴(ini [STYLE] Font=/LatinFont=)에 한글이 없으면 한글이 전부 '?' 로 찍혔다
+		// (티켓 A18 — 글꼴 파일이 없어 ProggyClean 으로 떨어진 경우도 같다). 내장 한글 글꼴(Jua)을 **맨 뒤에** 병합한다.
+		// 병합 체인은 앞에 온 글꼴이 그 글자를 담당하므로, 고른 글꼴에 있는 글자는 고른 글꼴 그대로 보이고
+		// 없는 글자(한글)만 Jua 가 채운다. 데이터는 아틀라스가 해제하므로 위 Jua 와 마찬가지로 복사본을 넘긴다.
+#ifdef SHERBET_UI_HARNESS
+		if (GetEnvironmentVariableW(L"SHERBET_UIH_NOFONTFIX", nullptr, 0) == 0) // 화면 점검 빌드 전용: 고치기 전 모습 비교
+#endif
+		{
+			const resources::data_resource jua_fill = resources::load_data_resource(IDR_FONT_SHERBET_BODY);
+			void *jua_fill_data = IM_ALLOC(jua_fill.data_size);
+			memcpy(jua_fill_data, jua_fill.data, jua_fill.data_size);
+			atlas->AddFontFromMemoryTTF(jua_fill_data, static_cast<int>(jua_fill.data_size), 0.0f, &cfg);
+		}
 	}
 
 	// Add editor font
@@ -572,6 +590,8 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	if (!global_config().get("OVERLAY", "TutorialProgress", _tutorial_index))
 		config.get("OVERLAY", "TutorialProgress", _tutorial_index);
 	config.get("OVERLAY", "VariableListHeight", _variable_editor_height);
+	// SHERBET: 높이 0 으로 저장돼 세부 조절 패널이 사라진 구매자가 있었다(티켓 A19) — 바닥을 둔다.
+	_variable_editor_height = sherbet::layout::clamp_variable_height(_variable_editor_height);
 	config.get("OVERLAY", "VariableListUseTabs", _variable_editor_tabs);
 	config.get("OVERLAY", "AutoSavePreset", _auto_save_preset);
 	config.get("OVERLAY", "ShowPresetTransitionMessage", _show_preset_transition_message);
@@ -629,7 +649,9 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	  config.get("SHERBET", "BgFile", _sherbet_bg_file);
 	  config.get("SHERBET", "BgOpacity", _sherbet_bg_opacity);
 	  config.get("SHERBET", "BgDim", _sherbet_bg_dim);
-	  _sherbet_bg_dirty = true; } // 로드 후 이미지 재로딩 예약
+	  _sherbet_bg_dirty = true; // 로드 후 이미지 재로딩 예약
+	  config.get("SHERBET", "OffNoticeDismissed", _sherbet_off_dismissed);
+	  config.get("SHERBET", "AutoFetchDone", _sherbet_autofetch_done); }
 
 	ImGuiStyle &imgui_style = _imgui_context->Style;
 	config.get("STYLE", "Alpha", imgui_style.Alpha);
@@ -855,6 +877,8 @@ void reshade::runtime::save_config_gui(ini_file &config) const
 	config.set("SHERBET", "BgFile", _sherbet_bg_file);
 	config.set("SHERBET", "BgOpacity", _sherbet_bg_opacity);
 	config.set("SHERBET", "BgDim", _sherbet_bg_dim);
+	config.set("SHERBET", "OffNoticeDismissed", _sherbet_off_dismissed);
+	config.set("SHERBET", "AutoFetchDone", _sherbet_autofetch_done);
 
 	const ImGuiStyle &imgui_style = _imgui_context->Style;
 	config.set("STYLE", "Alpha", imgui_style.Alpha);
@@ -1383,6 +1407,39 @@ void reshade::runtime::draw_gui()
 			else if (cmd == "wait") s_uih.wait = std::atoi(arg.c_str());
 			else if (cmd == "trace") s_uih.trace = std::atoi(arg.c_str());
 			else if (cmd == "wplace") { _sherbet_ime_whisper_placing = true; _sherbet_ime_whisper_intro = 0.0f; } // 귓속말 버튼 자리 잡기 화면
+			// 커스텀 배경(GIF) 점검: 파일 바꾸기 / 새로고침 / 디바이스 리셋 흉내(runtime.cpp 의 해제 경로와 같은 줄) / 상태 기록
+			else if (cmd == "bgfile") { _sherbet_bg_on = true; _sherbet_bg_file = arg; _sherbet_bg_dirty = true; }
+			else if (cmd == "bgrefresh") { _sherbet_bg_dirty = true; _sherbet_bg_reload = true; }
+			else if (cmd == "bgreset")
+			{
+				_device->destroy_resource(_sherbet_bg_tex);
+				_sherbet_bg_tex = {};
+				_device->destroy_resource_view(_sherbet_bg_srv);
+				_sherbet_bg_srv = {};
+				_sherbet_bg_dirty = true;
+			}
+			else if (cmd == "bgstat")
+			{
+				std::ofstream uih_bg(uih_dir / L"uih_bgstat.txt", std::ios::app);
+				uih_bg << arg << " open=" << _show_overlay << " file=" << _sherbet_bg_file << " load=" << _sherbet_bg_load
+					<< " srv=" << (_sherbet_bg_srv != 0) << " tex=" << _sherbet_bg_w << 'x' << _sherbet_bg_h;
+				if (const std::shared_ptr<sherbet::bganim::shared> a = _sherbet_bg_anim)
+				{
+					std::lock_guard<std::mutex> lock(a->lock);
+					size_t bytes = a->current.size();
+					for (const sherbet::bganim::ready_frame &f : a->ring)
+						bytes += f.px.size();
+					uih_bg << " state=" << a->state.load() << " src=" << a->src_w << 'x' << a->src_h << " out=" << a->pl.out_w << 'x' << a->pl.out_h
+						<< " too_big=" << a->pl.too_big << " frames=" << a->delays.size() << " ring=" << a->ring.size() << " bytes=" << bytes
+						<< " decoded=" << a->decoded.load() << " dropped=" << a->dropped.load() << " loops=" << a->loops.load()
+						<< " shown_seq=" << a->shown_seq << " uploads=" << a->uploads << " clock_ms=" << static_cast<long long>(a->clock_ms);
+				}
+				else
+				{
+					uih_bg << " anim=none";
+				}
+				uih_bg << '\n';
+			}
 			else if (cmd == "shot")
 			{
 				_screenshot_name = arg;
@@ -2669,6 +2726,8 @@ void reshade::runtime::draw_gui()
 					ImGui::PopStyleColor();
 					ImGui::SameLine(0.0f, 0.0f);
 					ImGui::TextUnformatted(label.c_str() + key_offset + 2, label.c_str() + label.size());
+					// SHERBET: 이 안내는 메뉴를 한 번 열 때까지 계속 떠 있다. "이거 어떻게 지워요" 문의가 왔다(티켓 사용법·화면 표시).
+					ImGui::Text("'%s' \xED\x82\xA4\xEB\xA5\xBC \xEB\x88\x84\xEB\xA5\xB4\xEB\xA9\xB4 \xEB\xA9\x94\xEB\x89\xB4\xEA\xB0\x80 \xEC\x97\xB4\xEB\xA6\xAC\xEA\xB3\xA0 \xEC\x9D\xB4 \xEC\x95\x88\xEB\x82\xB4\xEB\x8A\x94 \xEC\x82\xAC\xEB\x9D\xBC\xEC\xA0\xB8\xEC\x9A\x94", input::key_name(_overlay_key_data).c_str()); // "'…' 키를 누르면 메뉴가 열리고 이 안내는 사라져요"
 				}
 				else
 				{
@@ -2690,7 +2749,7 @@ void reshade::runtime::draw_gui()
 			if (!addon_all_loaded)
 				error_message += static_cast<std::string &&>(_("There were errors loading some add-ons.") + " ");
 #endif
-			if (!_last_reload_successful)
+			if (!_last_reload_successful && sherbet_fx_errors_matter()) // SHERBET: 프리셋이 안 쓰는 효과의 실패만이면 빨간 오류를 띄우지 않는다
 				error_message += static_cast<std::string &&>(_("There were errors loading some effects.") + " ");
 
 			if (!error_message.empty())
@@ -2977,9 +3036,16 @@ void reshade::runtime::draw_gui()
 			const ImVec2 sherbet_vmin = ImGui::GetWindowPos();
 			const ImVec2 sherbet_vmax = ImVec2(sherbet_vmin.x + ImGui::GetWindowSize().x, sherbet_vmin.y + ImGui::GetWindowSize().y);
 			static float s_sherbet_time = 0.0f; s_sherbet_time += _imgui_context->IO.DeltaTime;
+			// SHERBET: 배경 보기 탭에 있는데 기능이 꺼졌으면(잠금 화면 미리보기 포함) 홈으로 — 배경을 그리기 전에 정한다.
+			_sherbet_tab = sherbet::bgview::resolve_tab(_sherbet_tab, sherbet_feature_unlocked("custompicture"), _sherbet_bg_on);
+			const bool sherbet_bgview_tab = _sherbet_tab == sherbet::bgview::kTab;
 			// SHERBET: custompicture 기능 구매자 — 켜져 있고 이미지가 로딩됐으면 그라디언트 대신 사진 배경 + 가독성 스크림
+			_sherbet_bg_draw[0] = sherbet_vmax.x - sherbet_vmin.x; // GIF 를 풀 크기 = 실제로 그려지는 크기(지금 창)
+			_sherbet_bg_draw[1] = sherbet_vmax.y - sherbet_vmin.y;
 			if (_sherbet_bg_dirty)
 				sherbet_load_background();
+			if (_sherbet_bg_on && sherbet_feature_unlocked("custompicture"))
+				sherbet_bg_anim_tick(); // GIF 배경: 여기(메뉴를 그릴 때)서만 흐르고 올린다
 			// 판정은 sherbet_feature_unlocked 로 한다 — has_feature 만 보면 「잠금 화면
 			// 미리보기」를 켜도 배경은 계속 그려져서, 판매자가 잠긴 화면을 확인할 수 없다.
 			// (잠긴 기능은 UI 뿐 아니라 일도 돌면 안 된다 — sherbet_paid.hpp 규약.)
@@ -2993,9 +3059,10 @@ void reshade::runtime::draw_gui()
 				ImVec2 uv0(0, 0), uv1(1, 1);
 				if (img_ar > win_ar) { const float u = win_ar / img_ar; uv0.x = 0.5f - u * 0.5f; uv1.x = 0.5f + u * 0.5f; }
 				else                 { const float v = img_ar / win_ar; uv0.y = 0.5f - v * 0.5f; uv1.y = 0.5f + v * 0.5f; }
-				const float op = ImClamp(_sherbet_bg_opacity, 0.0f, 1.0f);
+				// 배경 보기 탭은 그림 그대로 — 투명도·어둡게 설정을 무시한다(카드가 없으니 가독성 스크림이 필요 없다).
+				const float op = sherbet_bgview_tab ? 1.0f : ImClamp(_sherbet_bg_opacity, 0.0f, 1.0f);
 				sherbet_bg->AddImageRounded(_sherbet_bg_srv.handle, sherbet_vmin, sherbet_vmax, uv0, uv1, IM_COL32(255, 255, 255, static_cast<int>(op * 255.0f)), 12.0f);
-				const int dim = static_cast<int>(ImClamp(_sherbet_bg_dim, 0.0f, 1.0f) * 255.0f);
+				const int dim = sherbet_bgview_tab ? 0 : static_cast<int>(ImClamp(_sherbet_bg_dim, 0.0f, 1.0f) * 255.0f);
 				if (dim > 0)
 					sherbet_bg->AddRectFilled(sherbet_vmin, sherbet_vmax, IM_COL32(0, 0, 0, dim), 12.0f);
 			}
@@ -3003,7 +3070,8 @@ void reshade::runtime::draw_gui()
 			{
 				sherbet::draw_background(sherbet_bg, sherbet_vmin, sherbet_vmax, sherbet::active_theme(), s_sherbet_time, 12.0f);
 			}
-			sherbet::draw_particles(sherbet_bg, sherbet_vmin, sherbet_vmax, sherbet::active_theme(), s_sherbet_time);
+			if (!(sherbet_bgview_tab && sherbet_photo_bg)) // 배경 보기 는 그림만 — 테마 파티클을 얹지 않는다
+				sherbet::draw_particles(sherbet_bg, sherbet_vmin, sherbet_vmax, sherbet::active_theme(), s_sherbet_time);
 			// 얇은 테두리(카드 느낌)
 			sherbet_bg->AddRect(sherbet_vmin, sherbet_vmax, sherbet::active_theme().border, 12.0f, 0, 1.5f);
 			if (s_sherbet_glow_t < 1.0f && !sherbet_ghost)
@@ -3028,6 +3096,25 @@ void reshade::runtime::draw_gui()
 			_sherbet_content_was_active = active_now;
 			if (_sherbet_content_done_timer > 0.0f)
 				_sherbet_content_done_timer -= _imgui_context->IO.DeltaTime;
+		}
+		// SHERBET: 자동 내 전용 불러오기(티켓 A15 — 버튼을 몰라 프리셋·이펙트 없이 문의). 판정은 sherbet_nudge.hpp.
+		// 메뉴를 그리는 이 자리에 둔다 — 받은 뒤 효과 다시 읽기(take_files_changed)와 "불러오기 완료" 배너가 여기 있다.
+		// 로그인한 계정마다 한 번 시도하고 곧바로 설정에 남긴다 — 실패해도 다시 돌지 않는다.
+		if (sherbet::auth::enabled() && _sherbet_auth.is_authed())
+		{
+			const std::string af_account = _sherbet_auth.account_id();
+			if (af_account != _sherbet_autofetch_seen)
+			{
+				_sherbet_autofetch_seen = af_account;
+				bool af_have_cache = false;
+				const size_t af_missing = _sherbet_auth.count_missing_content(af_have_cache);
+				if (sherbet::nudge::should_autofetch(true, true, af_account, _sherbet_autofetch_done, af_have_cache, af_missing, _sherbet_auth.content_active()))
+				{
+					_sherbet_autofetch_done = sherbet::nudge::add_id(_sherbet_autofetch_done, af_account);
+					save_config();
+					_sherbet_auth.begin_fetch_content();
+				}
+			}
 		}
 		// (/content/me 반영은 draw_gui 맨 위 — early-out 위 — 로 옮겼다. 메뉴를 안 열어도 산 기능이 열려야 한다.)
 		if (_sherbet_auth.take_files_changed())
@@ -3118,6 +3205,26 @@ void reshade::runtime::draw_gui()
 			// 상태 텍스트(대기중/거부 사유/실패) — status_text()는 락 안에서 복사한 std::string 값 반환
 			const std::string st = _sherbet_auth.status_text();
 			if (!st.empty()) { ImGui::Spacing(); centered_text(st.c_str()); }
+
+			// SHERBET: 다른 디스코드 계정으로 로그인한 경우를 스스로 알아보게(티켓 A9). 토큰에 남은 이름이 있으면
+			// (역할이 빠져 verify 가 거절한 경우) 그 계정을 말해 주고, 역할 거절 직후면 브라우저 계정을 확인하라고 한다.
+			// 서버는 거절할 때 이름을 안 보내므로 그 경우엔 이름 없이 안내만 한다.
+			if (const std::string last_acc = _sherbet_auth.account_name(); !last_acc.empty() && !busy)
+			{
+				char acc_line[320];
+				std::snprintf(acc_line, sizeof(acc_line), "\xEC\xA7\x80\xEB\x82\x9C\xEB\xB2\x88\xEC\x97\x90\xEB\x8A\x94 %s \xEA\xB3\x84\xEC\xA0\x95\xEC\x9C\xBC\xEB\xA1\x9C \xEB\xA1\x9C\xEA\xB7\xB8\xEC\x9D\xB8\xED\x96\x88\xEC\x96\xB4\xEC\x9A\x94.", last_acc.c_str()); // "지난번에는 %s 계정으로 로그인했어요."
+				ImGui::Spacing();
+				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+				centered_text(acc_line);
+				centered_text("\xEA\xB5\xAC\xEB\xA7\xA4\xED\x95\x9C \xEA\xB3\x84\xEC\xA0\x95\xEC\x9D\xB4 \xEC\x95\x84\xEB\x8B\x88\xEB\xA9\xB4 \xEC\x9C\x84 \xEB\xB2\x84\xED\x8A\xBC\xEC\x9C\xBC\xEB\xA1\x9C \xEA\xB5\xAC\xEB\xA7\xA4\xED\x95\x9C \xEA\xB3\x84\xEC\xA0\x95\xEC\x97\x90 \xEB\x8B\xA4\xEC\x8B\x9C \xEB\xA1\x9C\xEA\xB7\xB8\xEC\x9D\xB8\xED\x95\xB4 \xEC\xA3\xBC\xEC\x84\xB8\xEC\x9A\x94"); // "구매한 계정이 아니면 위 버튼으로 구매한 계정에 다시 로그인해 주세요"
+				ImGui::PopStyleColor();
+			}
+			else if (st == "\xEA\xB5\xAC\xEB\xA7\xA4\xEC\x9E\x90 \xEC\x97\xAD\xED\x95\xA0\xEC\x9D\xB4 \xEC\x97\x86\xEC\x8A\xB5\xEB\x8B\x88\xEB\x8B\xA4") // "구매자 역할이 없습니다"(sherbet_auth.cpp 의 거절 문구)
+			{
+				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+				centered_text("\xEB\xB8\x8C\xEB\x9D\xBC\xEC\x9A\xB0\xEC\xA0\x80\xEC\x97\x90 \xEB\xA1\x9C\xEA\xB7\xB8\xEC\x9D\xB8\xEB\x90\x9C \xEB\x94\x94\xEC\x8A\xA4\xEC\xBD\x94\xEB\x93\x9C \xEA\xB3\x84\xEC\xA0\x95\xEC\x9D\xB4 \xEA\xB5\xAC\xEB\xA7\xA4\xED\x95\x9C \xEA\xB3\x84\xEC\xA0\x95\xEC\x9D\xB8\xEC\xA7\x80 \xED\x99\x95\xEC\x9D\xB8\xED\x95\xB4 \xEC\xA3\xBC\xEC\x84\xB8\xEC\x9A\x94"); // "브라우저에 로그인된 디스코드 계정이 구매한 계정인지 확인해 주세요"
+				ImGui::PopStyleColor();
+			}
 
 			ImGui::Spacing();
 			centered_text("\xEB\xA1\x9C\xEA\xB7\xB8\xEC\x9D\xB8 \xED\x9B\x84 \xEC\x9E\x90\xEB\x8F\x99\xEC\x9C\xBC\xEB\xA1\x9C \xEC\xA7\x84\xED\x96\x89\xEB\x90\xA9\xEB\x8B\x88\xEB\x8B\xA4"); // "로그인 후 자동으로 진행됩니다"
@@ -3265,6 +3372,7 @@ void reshade::runtime::draw_gui()
 				{ "##tab_optimize", ICON_FK_DASHBOARD, 6, "\xEC\xB5\x9C\xEC\xA0\x81\xED\x99\x94" }, // "최적화"
 				{ "##tab_engine", ICON_FK_BOLT, 8, "\xEC\x97\x94\xEC\xA7\x84\xEB\xA3\xB8" }, // "엔진룸"
 				{ "##tab_side", ICON_FK_COMMENTS, 9, "\xEC\x82\xAC\xEC\x9D\xB4\xEB\x93\x9C\xEA\xB3\xB5\xEC\xA7\x80" }, // "사이드공지"
+				{ "##tab_bgview", ICON_FK_PICTURE, sherbet::bgview::kTab, "\xEB\xB0\xB0\xEA\xB2\xBD \xEB\xB3\xB4\xEA\xB8\xB0" }, // "배경 보기" (번호 10 — 조건부, 아래 루프에서 거른다)
 				{ "##tab_settings", ICON_FK_SLIDERS, 2, "\xEC\x84\xA4\xEC\xA0\x95" }, // "설정"
 				{ "##tab_about", ICON_FK_INFO_CIRCLE, 3, "\xEC\xA0\x95\xEB\xB3\xB4" }, // "정보"
 				{ "##tab_addons", ICON_FK_PUZZLE_PIECE, 4, "\xEC\x95\xA0\xEB\x93\x9C\xEC\x98\xA8" }, // "애드온"
@@ -3272,17 +3380,23 @@ void reshade::runtime::draw_gui()
 			// 애드온 탭은 배열 마지막이므로 개수만 늘리면 노출된다.
 			// ⚠️ 배열에 항목을 추가하면 **반드시 여기도 같이 늘린다** — 안 그러면 마지막
 			//    탭이 조용히 사라진다(에임 탭 때 실제로 겪었다).
-			//    에임 4→5, 최적화 5→6, 에임 랩 6→7, 엔진룸 7→8, 사이드공지 8→9.
-			int item_count = 9;
+			//    에임 4→5, 최적화 5→6, 에임 랩 6→7, 엔진룸 7→8, 사이드공지 8→9, 배경 보기 9→10.
+			// 배경 보기 는 애드온과 달리 배열 **가운데** 있는 조건부 탭이라 개수로 가리지 않고
+			// 루프 안에서 거른다(개수로 가리면 그 뒤 탭들이 밀려 사라진다).
+			int item_count = 10;
+			const bool show_bgview = sherbet::bgview::rail_visible(sherbet_feature_unlocked("custompicture"), _sherbet_bg_on,
+				_sherbet_bg_srv != 0 && _sherbet_bg_w > 0, _sherbet_tab == sherbet::bgview::kTab);
 #if RESHADE_ADDON
 			// 서드파티 애드온(REST 등)이 로드돼 있을 때만 Add-ons 탭을 노출한다 (일반 구매자에겐 숨김).
 			// .addon 파일 로드분은 external=false 이지만 file 이 채워지고(REST), .asi 등 외부 등록분은 external=true.
 			// 빌트인(Generic Depth 등)은 external=false + file 이 비어 있어 자연히 제외된다.
 			for (const addon_info &info : addon_loaded_info)
-				if (info.external || !info.file.empty()) { item_count = 10; break; }
+				if (info.external || !info.file.empty()) { item_count = 11; break; }
 #endif
 			for (int i = 0; i < item_count; ++i)
 			{
+				if (items[i].tab == sherbet::bgview::kTab && !show_bgview)
+					continue;
 				ImGui::SetCursorPosX((sherbet::rail_width - sherbet::rail_button_size) * 0.5f);
 				if (sherbet::rail_button(items[i].id, items[i].icon, _sherbet_tab == items[i].tab))
 					_sherbet_tab = items[i].tab;
@@ -3343,6 +3457,7 @@ void reshade::runtime::draw_gui()
 		case 7: draw_gui_aimlab(); break;
 		case 8: draw_gui_engine(); break;
 		case 9: draw_gui_sidenotice(); break;
+		case sherbet::bgview::kTab: draw_gui_bgview(); break;
 		default: draw_gui_home(); break;
 		}
 		ImGuiWindow *const sherbet_content_window = ImGui::GetCurrentWindow();
@@ -3728,6 +3843,9 @@ void reshade::runtime::draw_gui_home()
 		}
 	}
 
+	// SHERBET: 산 기능이 꺼져 있으면 한 줄 알림(티켓 A15). 대신 켜지는 않는다.
+	draw_sherbet_off_notice();
+
 	// (b) 프리셋 줄 — 아래 이펙트 목록을 하나씩 만지기 전에 "통째로 바꾸는" 길을 먼저 보여준다.
 	//     아래 스톡 프리셋 바(파일명·저장·새로 만들기)는 그대로 둔다 — 직접 만들어 쓰는 사람의
 	//     동선이다. 이 줄은 그 위에 얹기만 한다.
@@ -4091,7 +4209,7 @@ void reshade::runtime::draw_gui_home()
 
 		ImGui::Spacing();
 
-		if (!_last_reload_successful)
+		if (!_last_reload_successful && sherbet_fx_errors_matter()) // SHERBET: 안 쓰는 효과의 실패는 아래 목록에서 흐리게만
 		{
 			ImGui::PushTextWrapPos();
 			ImGui::PushStyleColor(ImGuiCol_Text, COLOR_RED);
@@ -4116,7 +4234,7 @@ void reshade::runtime::draw_gui_home()
 		float bottom_height = _variable_editor_height;
 		bottom_height = std::max(bottom_height, 20.0f);
 		bottom_height = ImGui::GetFrameHeightWithSpacing() + _imgui_context->Style.ItemSpacing.y + (
-			_performance_mode ? 0 : (17 /* splitter */ + (bottom_height + (_tutorial_index == 3 ? 175 : 0))));
+			_performance_mode ? ImGui::GetFrameHeightWithSpacing() /* SHERBET: 성능 모드 안내 한 줄 */ : (17 /* splitter */ + (bottom_height + (_tutorial_index == 3 ? 175 : 0))));
 		bottom_height = std::min(bottom_height, ImGui::GetContentRegionAvail().y - 20.0f);
 
 		if (ImGui::BeginChild("##techniques", ImVec2(0, -bottom_height), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollWithMouse))
@@ -4187,6 +4305,21 @@ void reshade::runtime::draw_gui_home()
 
 		if (_tutorial_index == 3)
 			ImGui::PopStyleColor();
+	}
+	else if (_tutorial_index > 2 && _performance_mode)
+	{
+		// SHERBET: 성능 모드에서는 세부 조절 패널이 통째로 사라져서 "조절하는 곳이 없어졌어요" 문의가 왔다(티켓 A20).
+		// 패널 자리에 이유와 끄는 스위치를 바로 둔다(아래 줄의 성능 모드 체크와 같은 값·같은 동작).
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextColored(sherbet::status_color(sherbet::status::warn), "%s", ICON_FK_BOLT "  \xEC\x84\xB1\xEB\x8A\xA5 \xEB\xAA\xA8\xEB\x93\x9C\xEA\xB0\x80 \xEC\xBC\x9C\xEC\xA0\xB8 \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94. \xEB\x81\x84\xEB\xA9\xB4 \xEC\x84\xB8\xEB\xB6\x80 \xEC\xA1\xB0\xEC\xA0\x88\xEC\x9D\xB4 \xEB\xB3\xB4\xEC\x97\xAC\xEC\x9A\x94."); // "성능 모드가 켜져 있어요. 끄면 세부 조절이 보여요."
+		ImGui::SameLine();
+		ImGui::BeginDisabled(is_loading());
+		if (ImGui::Checkbox(_("Performance Mode") + "##sherbet_perf_inline", &_performance_mode))
+		{
+			save_config();
+			reload_effects();
+		}
+		ImGui::EndDisabled();
 	}
 
 	if (_tutorial_index > 3)
@@ -4419,10 +4552,26 @@ void reshade::runtime::sherbet_load_background()
 	if (_sherbet_bg_tex != 0) { _device->destroy_resource(_sherbet_bg_tex); _sherbet_bg_tex = {}; }
 	_sherbet_bg_w = _sherbet_bg_h = 0;
 
+	// GIF: 끔·다른 파일·새로고침이면 풀어 둔 장면을 놓는다. 같은 파일(디바이스 리셋 뒤)이면 RAM 에 둔 것으로
+	// 텍스처만 다시 만든다(sherbet_bg_anim_tick).
+	const bool bg_reload = _sherbet_bg_reload;
+	_sherbet_bg_reload = false;
+	if (_sherbet_bg_anim != nullptr && (bg_reload || !_sherbet_bg_on || _sherbet_bg_anim->file != _sherbet_bg_file))
+		sherbet_bg_anim_release();
+
 	if (!_sherbet_bg_on || _sherbet_bg_file.empty())
 		return; // 끔이거나 선택 파일 없음 → 이미지 불필요(미시도 0 으로 남긴다)
 
 	const std::filesystem::path path = _config_path.parent_path() / L"Sherbet-Backgrounds" / std::filesystem::u8path(_sherbet_bg_file);
+	std::string bg_ext = path.extension().u8string();
+	std::transform(bg_ext.begin(), bg_ext.end(), bg_ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	if (bg_ext == ".gif")
+	{
+		// 다른 스레드에서 푼다 — 큰 GIF 도 게임이 멈추지 않는다. 첫 장면이 풀리면 tick 이 텍스처를 만든다.
+		if (_sherbet_bg_anim == nullptr)
+			_sherbet_bg_anim = sherbet::bganim::start(path, _sherbet_bg_file, _sherbet_bg_draw[0], _sherbet_bg_draw[1]);
+		return;
+	}
 	std::error_code ec;
 	if (!std::filesystem::exists(path, ec))
 		{ _sherbet_bg_load = 2; return; }
@@ -4464,6 +4613,114 @@ void reshade::runtime::sherbet_load_background()
 	}
 
 	stbi_image_free(pixels);
+}
+// GIF 배경 한 프레임 — 메뉴를 그릴 때만 부른다(메뉴가 닫혀 있으면 풀기도, 올리기도, 시계도 멈춘다).
+// 텍스처는 하나. 보여 줄 장이 바뀐 프레임에만 그 장을 올린다. 풀기 스레드가 앞서 풀어 둔 장(ring) 가운데
+// 지금 시각의 순번 이하에서 가장 늦은 장을 고르고(sherbet_bganim.hpp pick_ready), 그보다 앞선 장은 버린다 —
+// 풀기가 늦어도 애니메이션은 느려지지 않고 장이 건너뛰어질 뿐이다. 이 함수는 기다리지 않는다.
+void reshade::runtime::sherbet_bg_anim_tick()
+{
+	const std::shared_ptr<sherbet::bganim::shared> a = _sherbet_bg_anim;
+	if (a == nullptr)
+		return;
+	a->last_draw_ms = sherbet::bganim::steady_ms();
+	const auto st = static_cast<sherbet::bganim::status>(a->state.load());
+
+	std::lock_guard<std::mutex> lock(a->lock);
+	int pick = -1;
+	if (st == sherbet::bganim::status::playing)
+	{
+		a->clock_ms += static_cast<double>(_imgui_context->IO.DeltaTime) * 1000.0;
+		const uint64_t target = sherbet::bganim::seq_at(a->delays, static_cast<uint64_t>(a->clock_ms));
+		a->target_seq = target;
+		std::vector<uint64_t> seqs;
+		seqs.reserve(a->ring.size());
+		for (const sherbet::bganim::ready_frame &f : a->ring)
+			seqs.push_back(f.seq);
+		pick = sherbet::bganim::pick_ready(seqs, target);
+		if (pick < 0 && a->current.empty() && !a->ring.empty())
+			pick = 0; // 아직 아무것도 안 보였다 — 첫 장부터
+	}
+	else if (!a->ring.empty())
+	{
+		pick = static_cast<int>(a->ring.size()) - 1; // 멈춘 그림·첫 장면만(깨진 GIF) — 가장 최근 것
+	}
+
+	bool changed = false;
+	if (pick >= 0)
+	{
+		a->current.swap(a->ring[static_cast<size_t>(pick)].px);
+		a->shown_seq = a->ring[static_cast<size_t>(pick)].seq;
+		a->dropped += static_cast<uint64_t>(pick); // 앞선 장은 늦어서 못 보여 주고 버린다
+		a->ring.erase(a->ring.begin(), a->ring.begin() + pick + 1);
+		changed = true;
+	}
+	if (a->current.empty())
+	{
+		if (st == sherbet::bganim::status::failed)
+		{
+			_sherbet_bg_load = 2; // 첫 장면도 못 풀었다 — 사진과 같은 빨간 안내
+			a->cancel = true;
+			_sherbet_bg_anim.reset();
+		}
+		return;
+	}
+
+	const uint32_t pitch = static_cast<uint32_t>(a->w) * 4u;
+	const api::subresource_data data = { a->current.data(), pitch, pitch * static_cast<uint32_t>(a->h) };
+	if (_sherbet_bg_tex == 0)
+	{
+		// 처음 또는 디바이스 리셋 뒤 — 지금 장(current)으로 텍스처를 만든다.
+		if (!_device->create_resource(
+				api::resource_desc(a->w, a->h, 1, 1, api::format::r8g8b8a8_unorm, 1, api::memory_heap::default_, api::resource_usage::shader_resource | api::resource_usage::copy_dest),
+				&data, api::resource_usage::shader_resource, &_sherbet_bg_tex))
+		{
+			_sherbet_bg_tex = {};
+			_sherbet_bg_load = 2;
+			a->cancel = true;
+			_sherbet_bg_anim.reset();
+			return;
+		}
+		if (!_device->create_resource_view(_sherbet_bg_tex, api::resource_usage::shader_resource, api::resource_view_desc(api::format::r8g8b8a8_unorm), &_sherbet_bg_srv))
+		{
+			_device->destroy_resource(_sherbet_bg_tex);
+			_sherbet_bg_tex = {};
+			_sherbet_bg_load = 2;
+			a->cancel = true;
+			_sherbet_bg_anim.reset();
+			return;
+		}
+		_sherbet_bg_w = a->w;
+		_sherbet_bg_h = a->h;
+		_sherbet_bg_load = 1;
+	}
+	else if (changed)
+	{
+		api::command_list *const cmd_list = _graphics_queue->get_immediate_command_list();
+		cmd_list->barrier(_sherbet_bg_tex, api::resource_usage::shader_resource, api::resource_usage::copy_dest);
+		cmd_list->update_texture_region(data, _sherbet_bg_tex, 0);
+		cmd_list->barrier(_sherbet_bg_tex, api::resource_usage::copy_dest, api::resource_usage::shader_resource);
+	}
+	else
+	{
+		return;
+	}
+	++a->uploads;
+}
+void reshade::runtime::sherbet_bg_anim_release()
+{
+	if (_sherbet_bg_anim == nullptr)
+		return;
+	// 풀기 스레드는 cancel 을 보고 다음 장 앞에서 끝난다(디코더 캔버스·파일 바이트는 그 스레드가 놓는다).
+	// 풀어 둔 장과 지금 장은 여기서 바로 놓는다.
+	_sherbet_bg_anim->cancel = true;
+	{
+		std::lock_guard<std::mutex> lock(_sherbet_bg_anim->lock);
+		std::deque<sherbet::bganim::ready_frame>().swap(_sherbet_bg_anim->ring);
+		std::vector<uint8_t>().swap(_sherbet_bg_anim->current);
+		std::vector<uint32_t>().swap(_sherbet_bg_anim->delays);
+	}
+	_sherbet_bg_anim.reset();
 }
 
 // ── SHERBET: 유료 기능 잠금 ──────────────────────────────────────────────────
@@ -4589,6 +4846,11 @@ void reshade::runtime::sherbet_draw_lock_footer(const sherbet::paid::feature &f)
 			ImGui::TextColored(done_col, ICON_FK_OK "  %s", kLockDone);
 		}
 		ImGui::TextDisabled("%s", kLockFetchHint);
+		// SHERBET: 산 줄 알았는데 잠겨 있다 → 다른 계정으로 로그인했을 수 있다(티켓 A9). 누구로 로그인했는지 보여 준다.
+		if (const std::string lock_acc = _sherbet_auth.account_name(); !lock_acc.empty())
+			ImGui::TextDisabled(ICON_FK_COMMENTS "  %s \xEA\xB3\x84\xEC\xA0\x95\xEC\x9C\xBC\xEB\xA1\x9C \xEB\xA1\x9C\xEA\xB7\xB8\xEC\x9D\xB8\xEB\x8F\xBC \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94", lock_acc.c_str()); // "%s 계정으로 로그인돼 있어요"
+		if (const std::string lock_err = _sherbet_auth.content_error(); !lock_err.empty() && !_sherbet_auth.content_active())
+			ImGui::TextColored(sherbet::status_color(sherbet::status::warn), "%s", lock_err.c_str()); // 불러오기가 서버에 못 닿았다(sherbet_netdiag.hpp)
 	}
 	else
 	{
@@ -4970,6 +5232,9 @@ bool reshade::runtime::draw_gui_spray_trainer()
 
 // SHERBET: 「에임」 탭 — 입력 진단 + 커스텀 조준점(설정 탭에서 이전).
 // 이 탭은 게임 메모리도 화면 픽셀도 읽지 않는다. 리쉐이드가 이미 후킹 중인 입력을 볼 뿐이다.
+// SHERBET: 에임 탭 맨 위 [색 바꾸기](발로란트) → 아래 색 칸을 펼쳐 화면에 데려온다(그 프레임 한 번).
+static bool s_sherbet_xh_jump_color = false;
+
 void reshade::runtime::draw_gui_aim()
 {
 	ImGui::PushFont(_sherbet_title_font, _imgui_context->Style.FontSizeBase * 1.6f);
@@ -4978,6 +5243,51 @@ void reshade::runtime::draw_gui_aim()
 	ImGui::Spacing();
 
 	bool modified = false;
+
+	// ── 조준점 모드 ──────────────────────────────────────────────────────────
+	// 클래식(점/십자/원/이미지)과 발로란트는 **저장이 완전히 별개**다(설계 §1.6):
+	// 기존 ini 키 SHERBET/Crosshair* 는 그대로 두고 새 설정은 SHERBET/Val* 로 간다.
+	// 그래서 업데이트해도 쓰던 조준점이 그대로 나오고, 언제든 되돌릴 수 있다.
+	// UI 에서만 3지 선택으로 묶는다 — 둘 다 켜면 조준점이 두 개 겹쳐 보이기 때문이다.
+	{
+		int xh_mode = _sherbet_val_on ? 2 : (_sherbet_crosshair_on ? 1 : 0);
+		const int xh_mode_prev = xh_mode;
+		ImGui::TextUnformatted(ICON_FK_CROSSHAIRS "  " "\xEC\xA1\xB0\xEC\xA4\x80\xEC\xA0\x90" /* 조준점 */);
+		ImGui::SameLine();
+		ImGui::RadioButton("\xEB\x81\x84\xEA\xB8\xB0" /* 끄기 */ "##xhmode", &xh_mode, 0);
+		ImGui::SameLine();
+		ImGui::RadioButton("\xED\x81\xB4\xEB\x9E\x98\xEC\x8B\x9D" /* 클래식 */ "##xhmode", &xh_mode, 1);
+		ImGui::SameLine();
+		ImGui::RadioButton("\xEB\xB0\x9C\xEB\xA1\x9C\xEB\x9E\x80\xED\x8A\xB8" /* 발로란트 */ "##xhmode", &xh_mode, 2);
+		if (xh_mode != xh_mode_prev)
+		{
+			_sherbet_crosshair_on = (xh_mode == 1);
+			_sherbet_val_on = (xh_mode == 2);
+			if (xh_mode != 0)
+				_sherbet_xh_last_mode = xh_mode; // 단축키로 다시 켤 때 이 모드로
+			modified = true;
+		}
+		ImGui::TextDisabled("%s", "\xEB\x91\x90 \xEB\xAA\xA8\xEB\x93\x9C\xEC\x9D\x98 \xEC\x84\xA4\xEC\xA0\x95\xEC\x9D\x80 \xEB\x94\xB0\xEB\xA1\x9C \xEC\xA0\x80\xEC\x9E\xA5\xEB\x8F\xBC\xEC\x9A\x94 \xE2\x80\x94 \xEB\xB0\x94\xEA\xBF\x94\xEB\x8F\x84 \xEC\x9B\x90\xEB\x9E\x98 \xEC\x84\xA4\xEC\xA0\x95\xEC\x9D\xB4 \xEC\x82\xAC\xEB\x9D\xBC\xEC\xA7\x80\xEC\xA7\x80 \xEC\x95\x8A\xEC\x8A\xB5\xEB\x8B\x88\xEB\x8B\xA4" /* 두 모드의 설정은 따로 저장돼요 — 바꿔도 원래 설정이 사라지지 않습니다 */);
+		// SHERBET: 끄기·색·위치를 탭 맨 위에서 바로(티켓 사용법·조준점 9건 — 스프레이 트레이너 밑까지 내려야 보였다).
+		// 클래식은 아래 편집기와 같은 값을 여기서 바로 고친다. 발로란트 색은 공유 코드와 묶여 있어 아래 칸으로 데려간다.
+		if (xh_mode == 1)
+		{
+			if (_sherbet_crosshair_builtin != 0)
+				modified |= ImGui::ColorEdit4("\xEC\x83\x89\xEC\x83\x81##xhquick", _sherbet_crosshair_col, ImGuiColorEditFlags_AlphaBar); // "색상"
+			modified |= ImGui::SliderFloat2("\xEC\x9C\x84\xEC\xB9\x98 X/Y##xhquick", _sherbet_crosshair_off, -400.0f, 400.0f, "%.0f"); // "위치 X/Y"
+		}
+		else if (xh_mode == 2)
+		{
+			if (sherbet::pill_button(ICON_FK_TINT "  \xEC\x83\x89 \xEB\xB0\x94\xEA\xBE\xB8\xEA\xB8\xB0##xhquick", false)) // "색 바꾸기"
+				s_sherbet_xh_jump_color = true;
+			ImGui::SameLine();
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextDisabled("%s", "\xEB\xB0\x9C\xEB\xA1\x9C\xEB\x9E\x80\xED\x8A\xB8 \xEC\xA1\xB0\xEC\xA4\x80\xEC\xA0\x90\xEC\x9D\x80 \xED\x99\x94\xEB\xA9\xB4 \xEC\xA0\x95\xEA\xB0\x80\xEC\x9A\xB4\xEB\x8D\xB0\xEC\x97\x90 \xEA\xB7\xB8\xEB\xA0\xA4\xEC\xA0\xB8\xEC\x9A\x94"); // "발로란트 조준점은 화면 정가운데에 그려져요"
+		}
+		// (안티치트 경고문 삭제 — 사용자 결정 2026-07-31: FiveM 은 커스텀 조준점 소프트웨어를
+		//  허용하므로 겁주는 문구가 오히려 상품 신뢰를 깎는다. 되살리지 말 것.)
+	}
+	ImGui::Spacing();
 
 	// ── 스프레이 트레이너 (유료 기능 'spray') ────────────────────────────────
 	// ⚠️ 이 탭의 나머지 — 커스텀 조준점 편집기와 「마켓에서 조준점 고르기」 — 는 **무료**다.
@@ -5162,34 +5472,6 @@ void reshade::runtime::draw_gui_aim()
 		ImGui::Spacing();
 	}
 
-	// ── 조준점 모드 ──────────────────────────────────────────────────────────
-	// 클래식(점/십자/원/이미지)과 발로란트는 **저장이 완전히 별개**다(설계 §1.6):
-	// 기존 ini 키 SHERBET/Crosshair* 는 그대로 두고 새 설정은 SHERBET/Val* 로 간다.
-	// 그래서 업데이트해도 쓰던 조준점이 그대로 나오고, 언제든 되돌릴 수 있다.
-	// UI 에서만 3지 선택으로 묶는다 — 둘 다 켜면 조준점이 두 개 겹쳐 보이기 때문이다.
-	{
-		int xh_mode = _sherbet_val_on ? 2 : (_sherbet_crosshair_on ? 1 : 0);
-		const int xh_mode_prev = xh_mode;
-		ImGui::TextUnformatted(ICON_FK_CROSSHAIRS "  " "\xEC\xA1\xB0\xEC\xA4\x80\xEC\xA0\x90" /* 조준점 */);
-		ImGui::SameLine();
-		ImGui::RadioButton("\xEB\x81\x84\xEA\xB8\xB0" /* 끄기 */ "##xhmode", &xh_mode, 0);
-		ImGui::SameLine();
-		ImGui::RadioButton("\xED\x81\xB4\xEB\x9E\x98\xEC\x8B\x9D" /* 클래식 */ "##xhmode", &xh_mode, 1);
-		ImGui::SameLine();
-		ImGui::RadioButton("\xEB\xB0\x9C\xEB\xA1\x9C\xEB\x9E\x80\xED\x8A\xB8" /* 발로란트 */ "##xhmode", &xh_mode, 2);
-		if (xh_mode != xh_mode_prev)
-		{
-			_sherbet_crosshair_on = (xh_mode == 1);
-			_sherbet_val_on = (xh_mode == 2);
-			if (xh_mode != 0)
-				_sherbet_xh_last_mode = xh_mode; // 단축키로 다시 켤 때 이 모드로
-			modified = true;
-		}
-		ImGui::TextDisabled("%s", "\xEB\x91\x90 \xEB\xAA\xA8\xEB\x93\x9C\xEC\x9D\x98 \xEC\x84\xA4\xEC\xA0\x95\xEC\x9D\x80 \xEB\x94\xB0\xEB\xA1\x9C \xEC\xA0\x80\xEC\x9E\xA5\xEB\x8F\xBC\xEC\x9A\x94 \xE2\x80\x94 \xEB\xB0\x94\xEA\xBF\x94\xEB\x8F\x84 \xEC\x9B\x90\xEB\x9E\x98 \xEC\x84\xA4\xEC\xA0\x95\xEC\x9D\xB4 \xEC\x82\xAC\xEB\x9D\xBC\xEC\xA7\x80\xEC\xA7\x80 \xEC\x95\x8A\xEC\x8A\xB5\xEB\x8B\x88\xEB\x8B\xA4" /* 두 모드의 설정은 따로 저장돼요 — 바꿔도 원래 설정이 사라지지 않습니다 */);
-		// (안티치트 경고문 삭제 — 사용자 결정 2026-07-31: FiveM 은 커스텀 조준점 소프트웨어를
-		//  허용하므로 겁주는 문구가 오히려 상품 신뢰를 깎는다. 되살리지 말 것.)
-	}
-	ImGui::Spacing();
 
 	// ── 조준점 켜기/끄기 단축키 ──────────────────────────────────────────────
 	// 판매자 요청: 게임 중에 메뉴를 안 열고 조준점만 숨겼다 다시 켠다(효과는 건드리지 않는다).
@@ -5216,6 +5498,8 @@ void reshade::runtime::draw_gui_aim()
 	}
 
 	// ── 발로란트 조준점 ──────────────────────────────────────────────────────
+	if (s_sherbet_xh_jump_color)
+		ImGui::SetNextItemOpen(true); // 맨 위 [색 바꾸기] — 접어 뒀어도 펼친다
 	if (ImGui::CollapsingHeader(ICON_FK_SLIDERS "  " "\xEB\xB0\x9C\xEB\xA1\x9C\xEB\x9E\x80\xED\x8A\xB8 \xEC\xA1\xB0\xEC\xA4\x80\xEC\xA0\x90" /* 발로란트 조준점 */, ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		namespace xhr = sherbet::crosshair;
@@ -5382,8 +5666,15 @@ void reshade::runtime::draw_gui_aim()
 			ImGui::TextColored(sherbet::status_color(sherbet::status::warn), "%s", ICON_FK_WARNING "  " "\xEC\x9D\xB4 \xEC\xBD\x94\xEB\x93\x9C\xEC\x97\x90\xEB\x8A\x94 \xEC\x8A\xAC\xEB\x9D\xBC\xEC\x9D\xB4\xEB\x8D\x94 \xEB\xB2\x94\xEC\x9C\x84\xEB\xA5\xBC \xEB\x84\x98\xEB\x8A\x94 \xEA\xB0\x92\xEC\x9D\xB4 \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94 \xE2\x80\x94 \xEA\xB7\xB8\xEB\x8C\x80\xEB\xA1\x9C \xEA\xB7\xB8\xEB\xA0\xA4\xEC\xA7\x80\xEC\xA7\x80\xEB\xA7\x8C, \xED\x95\xB4\xEB\x8B\xB9 \xEC\x8A\xAC\xEB\x9D\xBC\xEC\x9D\xB4\xEB\x8D\x94\xEB\xA5\xBC \xEA\xB1\xB4\xEB\x93\x9C\xEB\xA6\xAC\xEB\xA9\xB4 \xEB\xB2\x94\xEC\x9C\x84 \xEC\x95\x88\xEC\x9C\xBC\xEB\xA1\x9C \xEC\x9E\x98\xEB\xA6\xBD\xEB\x8B\x88\xEB\x8B\xA4" /* 이 코드에는 슬라이더 범위를 넘는 값이 있어요 — 그대로 그려지지만, 해당 슬라이더를 건드리면 범위 안으로 잘립니다 */);
 
 		// ── 조준점 (색 · 윤곽선 · 중앙 점 · 오차 토글) ────────────────────
+		if (s_sherbet_xh_jump_color)
+			ImGui::SetNextItemOpen(true);
 		if (ImGui::TreeNodeEx("##val_general", ImGuiTreeNodeFlags_DefaultOpen, "%s", "\xEC\xA1\xB0\xEC\xA4\x80\xEC\xA0\x90" /* 조준점 */))
 		{
+			if (s_sherbet_xh_jump_color)
+			{
+				ImGui::SetScrollHereY(0.15f); // 바로 아래 색 칸이 화면 위쪽에 오게
+				s_sherbet_xh_jump_color = false;
+			}
 			static const char *const kColorNames[9] = {
 				"\xED\x9D\xB0\xEC\x83\x89" /* 흰색 */, "\xEC\xB4\x88\xEB\xA1\x9D" /* 초록 */, "\xEC\x97\xB0\xEB\x91\x90" /* 연두 */, "\xEB\x85\xB8\xEB\x9E\x91\xEC\x97\xB0\xEB\x91\x90" /* 노랑연두 */, "\xEB\x85\xB8\xEB\x9E\x91" /* 노랑 */,
 				"\xEC\x8B\x9C\xEC\x95\x88" /* 시안 */, "\xEB\xB6\x84\xED\x99\x8D" /* 분홍 */, "\xEB\xB9\xA8\xEA\xB0\x95" /* 빨강 */, "\xEC\xBB\xA4\xEC\x8A\xA4\xED\x85\x80" /* 커스텀 */ };
@@ -5886,6 +6177,12 @@ void reshade::runtime::draw_gui_optimize()
 		{
 			sherbet_stat_row("\xEC\xBB\xB4\xED\x8C\x8C\xEC\x9D\xBC" /* 컴파일 */, value_x, col_warn, "\xEB\xB6\x88\xEB\x9F\xAC\xEC\x98\xA4\xEB\x8A\x94 \xEC\xA4\x91" /* 불러오는 중 */);
 		}
+		else if ((!_last_reload_successful || fx_failed > 0) && !sherbet_fx_errors_matter())
+		{
+			// SHERBET: 실패한 효과를 지금 프리셋이 안 쓴다 — 숨기지는 않되 빨간색으로 겁주지 않는다.
+			ImFormatString(buf, IM_ARRAYSIZE(buf), "%zu\xEA\xB0\x9C \xEC\x8B\xA4\xED\x8C\xA8 \xC2\xB7 \xEC\xA7\x80\xEA\xB8\x88 \xED\x94\x84\xEB\xA6\xAC\xEC\x85\x8B\xEC\x9D\x80 \xEC\x95\x88 \xEC\x8D\xA8\xEC\x84\x9C \xEB\xAC\xB4\xEC\x8B\x9C\xED\x95\xB4\xEB\x8F\x84 \xEB\x8F\xBC\xEC\x9A\x94" /* %zu개 실패 · 지금 프리셋은 안 써서 무시해도 돼요 */, fx_failed);
+			sherbet_stat_row("\xEC\xBB\xB4\xED\x8C\x8C\xEC\x9D\xBC" /* 컴파일 */, value_x, col_val, buf);
+		}
 		else if (!_last_reload_successful || fx_failed > 0)
 		{
 			ImFormatString(buf, IM_ARRAYSIZE(buf), ICON_FK_CANCEL "  " "%zu\xEA\xB0\x9C \xEC\x8B\xA4\xED\x8C\xA8 \xE2\x80\x94 \xED\x99\x88 \xED\x83\xAD\xEC\x9D\x98 \xED\x9A\xA8\xEA\xB3\xBC \xEB\xAA\xA9\xEB\xA1\x9D\xEC\x97\x90\xEC\x84\x9C \xED\x99\x95\xEC\x9D\xB8\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94" /* %zu개 실패 — 홈 탭의 효과 목록에서 확인하세요 */, fx_failed);
@@ -6036,6 +6333,8 @@ void reshade::runtime::draw_gui_optimize()
 			// 끊김 = 중앙값의 2배를 넘은 프레임. 0.5% 를 넘으면 눈에 띄는 수준이다.
 			ImFormatString(buf, IM_ARRAYSIZE(buf), "%zu\xED\x9A\x8C  \xC2\xB7  \xEC\xB5\x9C\xEC\x95\x85 %.1f ms" /* %zu회 · 최악 %.1f ms */, shown_stat.stutters, static_cast<double>(shown_stat.worst_ms));
 			sherbet_stat_row("\xEB\x81\x8A\xEA\xB9\x80" /* 끊김 */, value_x, shown_stat.stutters * 200 > shown_stat.frames ? col_warn : col_val, buf);
+			// SHERBET: "최악이 뭐예요" 문의(티켓 사용법·화면 표시 — 예전 "최근 60프레임 최악" 표시). 값 위에 올리면 설명.
+			ImGui::SetItemTooltip("%s", "\xEA\xB2\x8C\xEC\x9E\x84 \xEC\xA4\x91 \xEA\xB0\x80\xEC\x9E\xA5 \xEC\x98\xA4\xEB\x9E\x98 \xEA\xB1\xB8\xEB\xA6\xB0 \xED\x95\x9C \xED\x94\x84\xEB\xA0\x88\xEC\x9E\x84\xEC\x9D\x98 \xEC\x8B\x9C\xEA\xB0\x84\xEC\x9D\xB4\xEC\x97\x90\xEC\x9A\x94. \xED\x81\xB4\xEC\x88\x98\xEB\xA1\x9D \xEA\xB7\xB8 \xEC\x88\x9C\xEA\xB0\x84 \xED\x99\x94\xEB\xA9\xB4\xEC\x9D\xB4 \xEB\x9A\x9D \xEB\x81\x8A\xEA\xB2\xA8 \xEB\xB3\xB4\xEC\x97\xAC\xEC\x9A\x94."); // "게임 중 가장 오래 걸린 한 프레임의 시간이에요. 클수록 그 순간 화면이 뚝 끊겨 보여요."
 		}
 	}
 	sherbet::end_card();
@@ -8034,7 +8333,7 @@ void reshade::runtime::draw_gui_settings()
 				if (!it->is_regular_file(ec)) continue;
 				std::string e = it->path().extension().u8string();
 				std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-				if (e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".bmp" || e == ".tga")
+				if (sherbet::bgview::is_image_ext(e)) // 배경 보기 [이전]/[다음] 과 같은 판정
 					bg_files.push_back(it->path().filename().u8string());
 			}
 		}
@@ -8053,6 +8352,15 @@ void reshade::runtime::draw_gui_settings()
 				ICON_FK_CANCEL "  " "\xEC\x9D\xB4 \xEC\x82\xAC\xEC\xA7\x84\xEC\x9D\x84 \xEC\x9D\xBD\xEC\xA7\x80 \xEB\xAA\xBB\xED\x96\x88\xEC\x96\xB4\xEC\x9A\x94 \xE2\x80\x94 PNG \xEB\x82\x98 \xEC\x9D\xBC\xEB\xB0\x98 JPG \xEB\xA1\x9C \xEB\x8B\xA4\xEC\x8B\x9C \xEC\xA0\x80\xEC\x9E\xA5\xED\x95\xB4 \xEB\xB3\xB4\xEC\x84\xB8\xEC\x9A\x94"); // "이 사진을 읽지 못했어요 — PNG 나 일반 JPG 로 다시 저장해 보세요"
 		else
 			ImGui::TextDisabled("%s", "\xEC\x82\xAC\xEC\xA7\x84\xEC\x9D\x84 \xED\x8F\xB4\xEB\x8D\x94\xEC\x97\x90 \xEB\x84\xA3\xEA\xB3\xA0 \xEB\xAA\xA9\xEB\xA1\x9D\xEC\x97\x90\xEC\x84\x9C \xEA\xB3\xA0\xEB\xA5\xB4\xEC\x84\xB8\xEC\x9A\x94"); // 안내
+		if (_sherbet_bg_anim != nullptr)
+		{
+			const auto bg_anim_st = static_cast<sherbet::bganim::status>(_sherbet_bg_anim->state.load());
+			if (bg_anim_st == sherbet::bganim::status::loading)
+				ImGui::TextDisabled("%s", "GIF \xEB\xA5\xBC \xEB\xB6\x88\xEB\x9F\xAC\xEC\x98\xA4\xEB\x8A\x94 \xEC\xA4\x91\xEC\x9D\xB4\xEC\x97\x90\xEC\x9A\x94"); // "GIF 를 불러오는 중이에요"
+			else if (bg_anim_st == sherbet::bganim::status::fallback)
+				ImGui::TextDisabled("%s", "GIF \xEA\xB0\x80 \xEB\x84\x88\xEB\xAC\xB4 \xED\x81\xAC\xEA\xB1\xB0\xEB\x82\x98 \xEC\x9D\xBC\xEB\xB6\x80\xEA\xB0\x80 \xEA\xB9\xA8\xEC\xA0\xB8\xEC\x84\x9C \xEC\xB2\xAB \xEC\x9E\xA5\xEB\xA9\xB4\xEB\xA7\x8C \xEB\xB3\xB4\xEC\x97\xAC \xEC\xA4\x98\xEC\x9A\x94"); // "GIF 가 너무 크거나 일부가 깨져서 첫 장면만 보여 줘요"
+		}
+		ImGui::TextDisabled("%s", "GIF \xEB\x8F\x84 \xEB\x8F\xBC\xEC\x9A\x94 (\xEC\x9B\x80\xEC\xA7\x81\xEC\x9D\xB4\xEB\x8A\x94 \xEB\xB0\xB0\xEA\xB2\xBD) \xC2\xB7 \xED\x81\xB0 GIF \xEB\x8A\x94 \xEC\x9E\x90\xEB\x8F\x99\xEC\x9C\xBC\xEB\xA1\x9C \xEC\xA4\x84\xEC\x97\xAC\xEC\x9A\x94"); // "GIF 도 돼요 (움직이는 배경) · 큰 GIF 는 자동으로 줄여요"
 
 		if (ImGui::Button("\xED\x8F\xB4\xEB\x8D\x94 \xEC\x97\xB4\xEA\xB8\xB0##bg")) // "폴더 열기"
 		{
@@ -8063,7 +8371,11 @@ void reshade::runtime::draw_gui_settings()
 		}
 		ImGui::SameLine();
 		if (ImGui::Button("\xEC\x83\x88\xEB\xA1\x9C\xEA\xB3\xA0\xEC\xB9\xA8##bg")) // "새로고침"
+		{
 			bg_need_scan = true;
+			_sherbet_bg_dirty = true; // 고른 파일도 다시 읽는다(같은 GIF 라도 풀어 둔 장면을 놓고 다시 푼다)
+			_sherbet_bg_reload = true;
+		}
 
 		bg_changed |= ImGui::SliderFloat("\xED\x88\xAC\xEB\xAA\x85\xEB\x8F\x84##bg", &_sherbet_bg_opacity, 0.0f, 1.0f, "%.2f"); // "투명도"
 		bg_changed |= ImGui::SliderFloat("\xEC\x96\xB4\xEB\x91\xA1\xEA\xB2\x8C(\xEA\xB0\x80\xEB\x8F\x85\xEC\x84\xB1)", &_sherbet_bg_dim, 0.0f, 1.0f, "%.2f"); // "어둡게(가독성)"
@@ -8079,6 +8391,27 @@ void reshade::runtime::draw_gui_settings()
 	{
 	if (ImGui::Button(ICON_FK_FOLDER " " + _("Open base folder in explorer"), ImVec2(ImGui::GetContentRegionAvail().x, 0)))
 		utils::open_explorer(_config_path);
+
+	// SHERBET: [메뉴 배치 초기화] — 세부 조절 패널 높이·화면 표시 위치가 엉뚱하게 저장돼 안 보이게 된 경우(티켓 A19)
+	// 기본 자리로 되돌린다. 기본값은 sherbet_layout.hpp 한 곳에 있다. 효과·프리셋·켜고 끈 설정은 건드리지 않는다.
+	if (imgui::confirm_button(ICON_FK_UNDO "  \xEB\xA9\x94\xEB\x89\xB4 \xEB\xB0\xB0\xEC\xB9\x98 \xEC\xB4\x88\xEA\xB8\xB0\xED\x99\x94", ImGui::GetContentRegionAvail().x, // "메뉴 배치 초기화"
+			"%s", "\xEC\x84\xB8\xEB\xB6\x80 \xEC\xA1\xB0\xEC\xA0\x88 \xED\x8C\xA8\xEB\x84\x90 \xEB\x86\x92\xEC\x9D\xB4\xEC\x99\x80 \xED\x99\x94\xEB\xA9\xB4 \xED\x91\x9C\xEC\x8B\x9C(FPS\xC2\xB7\xED\x95\x9C\xEA\xB8\x80/\xEC\x98\x81\xEB\xAC\xB8\xC2\xB7\xEB\x82\xA8\xEC\x9D\x80 \xEC\x8B\x9C\xEA\xB0\x84\xC2\xB7\xEC\x82\xAC\xEC\x9D\xB4\xEB\x93\x9C\xEA\xB3\xB5\xEC\xA7\x80\xC2\xB7\xEB\x8F\x8B\xEB\xB3\xB4\xEA\xB8\xB0) \xEC\x9C\x84\xEC\xB9\x98\xEB\xA5\xBC \xEC\xB2\x98\xEC\x9D\x8C\xEC\x9C\xBC\xEB\xA1\x9C \xEB\x90\x98\xEB\x8F\x8C\xEB\xA6\xB4\xEA\xB9\x8C\xEC\x9A\x94?")) // "세부 조절 패널 높이와 화면 표시(FPS·한글/영문·남은 시간·사이드공지·돋보기) 위치를 처음으로 되돌릴까요?"
+	{
+		_variable_editor_height = sherbet::layout::kVariableListHeight;
+		_sherbet_osd_x = sherbet::layout::kOsdX;
+		_sherbet_osd_y = sherbet::layout::kOsdY;
+		_sherbet_ime_pos[0] = sherbet::layout::kImeX;
+		_sherbet_ime_pos[1] = sherbet::layout::kImeY;
+		_sherbet_timer_pos[0] = sherbet::layout::kTimerX;
+		_sherbet_timer_pos[1] = sherbet::layout::kTimerY;
+		_sherbet_side_pos[0] = sherbet::layout::kSideX;
+		_sherbet_side_pos[1] = sherbet::layout::kSideY;
+		_sherbet_mag_anchor[0] = sherbet::layout::kMagX;
+		_sherbet_mag_anchor[1] = sherbet::layout::kMagY;
+		_sherbet_mag_active_preset = -1; // 손으로 자리를 바꾼 것과 같다 — 프리셋 표시를 푼다
+		modified = true;
+	}
+	ImGui::SetItemTooltip("%s", "\xED\x8C\xA8\xEB\x84\x90\xEC\x9D\xB4\xEB\x82\x98 \xED\x99\x94\xEB\xA9\xB4 \xED\x91\x9C\xEC\x8B\x9C\xEA\xB0\x80 \xEC\x95\x88 \xEB\xB3\xB4\xEC\x9D\xBC \xEB\x95\x8C \xEB\x88\x84\xEB\xA5\xB4\xEC\x84\xB8\xEC\x9A\x94. \xED\x9A\xA8\xEA\xB3\xBC\xC2\xB7\xED\x94\x84\xEB\xA6\xAC\xEC\x85\x8B\xC2\xB7\xEC\xBC\x9C\xEA\xB3\xA0 \xEB\x81\x88 \xEC\x84\xA4\xEC\xA0\x95\xEC\x9D\x80 \xEA\xB7\xB8\xEB\x8C\x80\xEB\xA1\x9C\xEC\x98\x88\xEC\x9A\x94."); // "패널이나 화면 표시가 안 보일 때 누르세요. 효과·프리셋·켜고 끈 설정은 그대로예요."
 	ImGui::Spacing();
 
 	if (ImGui::CollapsingHeader(_("General"), ImGuiTreeNodeFlags_DefaultOpen))
@@ -8448,7 +8781,7 @@ void reshade::runtime::draw_gui_settings()
 			_rebuild_font_atlas = true;
 		}
 
-		if (_imgui_context->IO.Fonts->Fonts[0]->Sources.Size > 2 && // Latin font + main font + icon font
+		if (_imgui_context->IO.Fonts->Fonts[0]->Sources.Size > (_font_path.empty() ? 2 : 3) && // Latin font + main font + icon font (+ SHERBET 한글 채움 Jua — 글꼴을 고른 경우)
 			imgui::font_input_box(_("Latin font"), "ProggyClean.ttf", _latin_font_path, _file_selection_path, _font_size))
 		{
 			modified = true;
@@ -8513,6 +8846,8 @@ void reshade::runtime::draw_gui_settings()
 			osd_toggle(_("Show preset name"), _show_preset_name);
 			ImGui::EndGroup();
 			ImGui::SetItemTooltip(_("Check to always show on screen."));
+			// SHERBET: "화면 구석 FPS 숫자 어떻게 꺼요" 문의(티켓 사용법·화면 표시). 끄는 곳이 바로 위라는 것만 한 줄로.
+			ImGui::TextDisabled("%s", "\xEA\xB2\x8C\xEC\x9E\x84 \xED\x99\x94\xEB\xA9\xB4\xEC\x9D\x98 FPS \xEC\x88\xAB\xEC\x9E\x90\xEB\x8A\x94 \xEC\x9C\x84 'FPS \xED\x91\x9C\xEC\x8B\x9C' \xEC\xB2\xB4\xED\x81\xAC\xEB\xA5\xBC \xEB\x81\x84\xEB\xA9\xB4 \xEC\x82\xAC\xEB\x9D\xBC\xEC\xA0\xB8\xEC\x9A\x94"); // "게임 화면의 FPS 숫자는 위 'FPS 표시' 체크를 끄면 사라져요"
 
 			if (_input != nullptr)
 			{
@@ -9204,6 +9539,17 @@ void reshade::runtime::draw_gui_about()
 		ImGui::Text(ICON_FK_OK "  \xEB\x93\xB1\xEB\xA1\x9D \xEC\x86\x8C\xEC\x9C\xA0\xEC\x9E\x90: %s", about_owner.c_str()); // "등록 소유자 :"
 		if (SHERBET_ORDER_NO[0] != '\0')
 			ImGui::Text("   \xEC\xA3\xBC\xEB\xAC\xB8 #%s", SHERBET_ORDER_NO); // "주문 #"
+	}
+	// SHERBET: 어느 디스코드 계정으로 로그인했는지(티켓 A9 — 다른 계정으로 로그인해 역할이 없다고 나왔다).
+	// 로그아웃·다른 계정 로그인 경로는 따로 없어서 안내만 둔다.
+	if (sherbet::auth::enabled() && _sherbet_auth.is_authed())
+	{
+		if (const std::string about_acc = _sherbet_auth.account_name(); !about_acc.empty())
+		{
+			ImGui::Spacing();
+			ImGui::Text(ICON_FK_COMMENTS "  %s \xEA\xB3\x84\xEC\xA0\x95\xEC\x9C\xBC\xEB\xA1\x9C \xEB\xA1\x9C\xEA\xB7\xB8\xEC\x9D\xB8\xEB\x8F\xBC \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94", about_acc.c_str()); // "%s 계정으로 로그인돼 있어요"
+			ImGui::TextDisabled("%s", "\xEA\xB5\xAC\xEB\xA7\xA4\xED\x95\x9C \xEA\xB3\x84\xEC\xA0\x95\xEC\x9D\xB4 \xEC\x95\x84\xEB\x8B\x88\xEB\xA9\xB4 \xEB\x94\x94\xEC\x8A\xA4\xEC\xBD\x94\xEB\x93\x9C \xEB\xAC\xB8\xEC\x9D\x98\xEB\xA1\x9C \xEC\x95\x8C\xEB\xA0\xA4 \xEC\xA3\xBC\xEC\x84\xB8\xEC\x9A\x94"); // "구매한 계정이 아니면 디스코드 문의로 알려 주세요"
+		}
 	}
 	sherbet::end_card();
 
@@ -10302,7 +10648,127 @@ void reshade::runtime::draw_sherbet_fetch_button()
 		fetch_col.w = a;                                                // 마지막 1초 페이드
 		ImGui::TextColored(fetch_col, ICON_FK_OK "  \xEB\xB6\x88\xEB\x9F\xAC\xEC\x98\xA4\xEA\xB8\xB0 \xEC\x99\x84\xEB\xA3\x8C\x21"); // "불러오기 완료!"
 	}
+	// SHERBET: 서버에 못 닿았으면 이유 한 줄(인터넷 문제 / 서버 점검 — sherbet_netdiag.hpp). 예전엔 아무 말도 없었다.
+	if (const std::string fetch_err = _sherbet_auth.content_error(); !fetch_err.empty() && !_sherbet_auth.content_active())
+		ImGui::TextColored(sherbet::status_color(sherbet::status::warn), ICON_FK_WARNING "  %s", fetch_err.c_str());
 	ImGui::Spacing();
+}
+
+// SHERBET: 홈 맨 위 "<기능>을 구매했는데 꺼져 있어요 [켜기] [괜찮아요]"(티켓 A15, 13건).
+// ⚠️ 대신 켜지 않는다 — 켜는 것은 [켜기] 클릭뿐. [괜찮아요] 는 기능마다 설정(SHERBET/OffNoticeDismissed)에 남긴다.
+// 큰 스위치 하나로 켜고 끄는 유료 기능만 대상이다: 한글 키밀림 방지(imefix)·커스텀 사진 배경(custompicture).
+// (스프레이 트레이너는 스위치가 둘이라 "꺼져 있다" 가 한 뜻이 아니고, 에임 랩·최적화·사이드공지는 스위치가 없다.)
+void reshade::runtime::draw_sherbet_off_notice()
+{
+	// 역할을 모르는 빌드(온라인 인증 꺼짐 — 개발·데모)에서는 '샀다' 를 알 수 없다. has_feature 가 늘 참이라 오탐이 된다.
+	if (!sherbet::auth::enabled() || !_sherbet_auth.is_authed())
+		return;
+	std::vector<sherbet::nudge::paid_switch> sw;
+	if (const sherbet::paid::feature *const f = sherbet::paid::find("imefix"))
+		sw.push_back({ f->id, f->name, sherbet_feature_unlocked(f->id), _sherbet_ime_on });
+	if (const sherbet::paid::feature *const f = sherbet::paid::find("custompicture"))
+		sw.push_back({ f->id, f->name, sherbet_feature_unlocked(f->id), _sherbet_bg_on });
+	const sherbet::nudge::paid_switch *const n = sherbet::nudge::pick_off_notice(sw, _sherbet_off_dismissed);
+	if (n == nullptr)
+		return;
+
+	sherbet::begin_card("##sherbet_off_notice");
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(sherbet::active_theme().accent), ICON_FK_INFO_CIRCLE "  %s", sherbet::nudge::off_notice_text(n->name).c_str());
+	ImGui::SameLine();
+	if (sherbet::pill_button("\xEC\xBC\x9C\xEA\xB8\xB0##offnotice", true)) // "켜기"
+	{
+		if (std::strcmp(n->id, "imefix") == 0)
+		{
+			_sherbet_ime_on = true;
+		}
+		else
+		{
+			// 사진 배경은 켜기만 해서는 고른 사진이 없으면 아무것도 안 바뀐다 — 사진을 고르는 칸(설정 > 꾸미기)으로 데려간다.
+			_sherbet_bg_on = true;
+			_sherbet_bg_dirty = true;
+			if (_sherbet_bg_file.empty())
+			{
+				_sherbet_tab = 2;
+				_sherbet_settings_seg = 2;
+			}
+		}
+		save_config();
+	}
+	ImGui::SameLine();
+	if (sherbet::pill_button("\xEA\xB4\x9C\xEC\xB0\xAE\xEC\x95\x84\xEC\x9A\x94##offnotice", false)) // "괜찮아요"
+	{
+		_sherbet_off_dismissed = sherbet::nudge::add_id(_sherbet_off_dismissed, n->id);
+		save_config();
+	}
+	sherbet::end_card();
+}
+
+// SHERBET: 배경 보기 탭 — 카드 없이 배경만. 배경 자체는 창 배경 그리기(draw_gui)가 이 탭일 때
+// 투명도·어둡게를 무시하고 그린다. 여기는 아래쪽 얇은 띠 하나: 파일 이름 + [이전]/[다음].
+void reshade::runtime::draw_gui_bgview()
+{
+	const float frame_h = ImGui::GetFrameHeight();
+	const float strip_h = frame_h + 14.0f;
+	const float gap = 8.0f;
+
+	// 띠를 내용 영역 맨 아래에 붙인다.
+	ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ImMax(0.0f, ImGui::GetContentRegionAvail().y - strip_h - gap));
+	const ImVec2 p0 = ImGui::GetCursorScreenPos();
+	const float w = ImGui::GetContentRegionAvail().x;
+	ImDrawList *const dl = ImGui::GetWindowDrawList();
+	dl->AddRectFilled(p0, ImVec2(p0.x + w, p0.y + strip_h), IM_COL32(12, 12, 16, 170), strip_h * 0.5f); // 어떤 그림 위에서도 읽히는 중립 다크
+
+	const char *const prev_lbl = "\xEC\x9D\xB4\xEC\xA0\x84##bgview"; // "이전"
+	const char *const next_lbl = "\xEB\x8B\xA4\xEC\x9D\x8C##bgview"; // "다음"
+	const float bw_prev = ImGui::CalcTextSize(prev_lbl, nullptr, true).x + sherbet::pill_padding.x * 2.0f;
+	const float bw_next = ImGui::CalcTextSize(next_lbl, nullptr, true).x + sherbet::pill_padding.x * 2.0f;
+	const float spacing = _imgui_context->Style.ItemSpacing.x;
+	const float buttons_w = bw_prev + spacing + bw_next;
+	const float pad_x = strip_h * 0.5f;
+
+	// 파일 이름(읽는 중·읽기 실패면 그 말을 붙인다). 길면 말줄임.
+	std::string name = _sherbet_bg_file;
+	if (_sherbet_bg_load == 2)
+		name += "  \xC2\xB7  \xEC\x9D\xB4 \xEC\x82\xAC\xEC\xA7\x84\xEC\x9D\x84 \xEC\x9D\xBD\xEC\xA7\x80 \xEB\xAA\xBB\xED\x96\x88\xEC\x96\xB4\xEC\x9A\x94"; // " · 이 사진을 읽지 못했어요"
+	else if (_sherbet_bg_srv == 0)
+		name += "  \xC2\xB7  \xEB\xB6\x88\xEB\x9F\xAC\xEC\x98\xA4\xEB\x8A\x94 \xEC\xA4\x91\xEC\x9D\xB4\xEC\x97\x90\xEC\x9A\x94"; // " · 불러오는 중이에요"
+	const std::string shown = sherbet_ellipsize(name.c_str(), ImMax(40.0f, w - buttons_w - pad_x * 2.0f - spacing * 2.0f));
+	ImGui::SetCursorScreenPos(ImVec2(p0.x + pad_x, p0.y + (strip_h - frame_h) * 0.5f));
+	ImGui::AlignTextToFramePadding();
+	ImGui::TextColored(ImVec4(1.0f, 1.0f, 1.0f, 0.92f), "%s", shown.c_str());
+
+	int dir = 0;
+	ImGui::SetCursorScreenPos(ImVec2(p0.x + w - pad_x - buttons_w, p0.y + (strip_h - frame_h) * 0.5f));
+	if (sherbet::pill_button(prev_lbl, false))
+		dir = -1;
+	ImGui::SameLine();
+	if (sherbet::pill_button(next_lbl, false))
+		dir = +1;
+
+	if (dir != 0)
+	{
+		// 누를 때만 폴더를 훑는다(매 프레임 디스크를 뒤지지 않는다). 판정은 설정 탭 목록과 같은 is_image_ext.
+		std::vector<std::string> files;
+		const std::filesystem::path bg_dir = _config_path.parent_path() / L"Sherbet-Backgrounds";
+		std::error_code ec;
+		for (std::filesystem::directory_iterator it(bg_dir, ec), end; it != end; it.increment(ec))
+		{
+			if (!it->is_regular_file(ec))
+				continue;
+			std::string e = it->path().extension().u8string();
+			std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (sherbet::bgview::is_image_ext(e))
+				files.push_back(it->path().filename().u8string());
+		}
+		const std::string next = sherbet::bgview::step(files, _sherbet_bg_file, dir);
+		if (!next.empty() && next != _sherbet_bg_file)
+		{
+			_sherbet_bg_file = next;
+			_sherbet_bg_dirty = true; // 다음 프레임 창 배경 그리기가 새로 읽는다(GIF 면 풀어 둔 것을 놓고 새로 푼다)
+			save_config();
+		}
+	}
 }
 
 // SHERBET: 프리셋 전환 공용 경로.
@@ -11431,6 +11897,36 @@ void reshade::runtime::draw_variable_editor()
 
 	ImGui::EndDisabled();
 }
+// SHERBET: 효과 로드 실패를 빨간 오류로 띄울 만한가(티켓 A13). 판정은 sherbet_fxinfo.hpp.
+//   - 텍스처 원본 실패가 있었다 → 효과별로 가를 수 없으니 예전처럼 true
+//   - 실패한 효과가 하나도 안 보인다(원인을 모른다) → true
+//   - 실패한 효과 가운데 지금 프리셋이 쓰는 것이 있다 → true
+//   - 전부 프리셋이 안 쓰는 효과다 → false (목록에서 흐리게만 보여 준다)
+// 프리셋 파일을 매 프레임 읽지 않도록 리로드 횟수·프리셋 경로·실패 수가 바뀔 때만 다시 계산한다.
+bool reshade::runtime::sherbet_fx_errors_matter()
+{
+	if (_last_reload_successful)
+		return false;
+	if (_sherbet_tex_load_failed)
+		return true;
+	std::vector<std::string> failed;
+	for (const effect &e : _effects)
+		if (!e.compiled && !e.skipped)
+			failed.push_back(e.source_file.filename().u8string());
+	if (failed.empty())
+		return true;
+	if (_sherbet_fxerr_key_reload != _reload_count || _sherbet_fxerr_key_failed != failed.size() || _sherbet_fxerr_key_preset != _current_preset_path)
+	{
+		_sherbet_fxerr_key_reload = _reload_count;
+		_sherbet_fxerr_key_failed = failed.size();
+		_sherbet_fxerr_key_preset = _current_preset_path;
+		_sherbet_fxerr_techniques.clear();
+		ini_file::load_cache(_current_preset_path).get({}, "Techniques", _sherbet_fxerr_techniques);
+		_sherbet_fxerr_matter = sherbet::fxinfo::any_failure_matters(_sherbet_fxerr_techniques, failed);
+	}
+	return _sherbet_fxerr_matter;
+}
+
 void reshade::runtime::draw_technique_editor()
 {
 	if (_reload_count != 0 && _effects.empty())
@@ -11459,6 +11955,7 @@ void reshade::runtime::draw_technique_editor()
 
 	if (!_last_reload_successful)
 	{
+		sherbet_fx_errors_matter(); // SHERBET: 아래 흐림 판정이 쓸 프리셋 목록을 최신으로
 		// Add fake items at the top for effects that failed to compile
 		for (size_t effect_index = 0; effect_index < _effects.size(); ++effect_index)
 		{
@@ -11469,12 +11966,17 @@ void reshade::runtime::draw_technique_editor()
 
 			ImGui::PushID(static_cast<int>(_technique_sorting.size() + effect_index));
 
-			ImGui::PushStyleColor(ImGuiCol_Text, COLOR_RED);
+			// SHERBET: 지금 프리셋이 안 쓰는 효과의 실패는 흐리게 — 구매자가 다 고장 난 줄 알았다(티켓 A13, LONGEXPOSURE).
+			// 판정 목록(_sherbet_fxerr_techniques)은 위 sherbet_fx_errors_matter() 가 이 프레임에 이미 채웠다.
+			const bool fx_unused = !sherbet::fxinfo::preset_uses_effect(_sherbet_fxerr_techniques, effect.source_file.filename().u8string());
+			ImGui::PushStyleColor(ImGuiCol_Text, fx_unused ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled) : COLOR_RED);
 			ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
 
 			{
-				char label[128] = "";
+				char label[192] = "";
 				ImFormatString(label, IM_ARRAYSIZE(label), _("[%s] failed to compile"), effect.source_file.filename().u8string().c_str());
+				if (fx_unused)
+					ImStrncpy(label + strlen(label), " \xC2\xB7 \xEC\xA7\x80\xEA\xB8\x88 \xED\x94\x84\xEB\xA6\xAC\xEC\x85\x8B\xEC\x9D\x80 \xEC\x95\x88 \xEC\x8D\xA8\xEC\x9A\x94", IM_ARRAYSIZE(label) - strlen(label)); // " · 지금 프리셋은 안 써요"
 
 				bool value = false;
 				ImGui::Checkbox(label, &value);
@@ -11483,10 +11985,18 @@ void reshade::runtime::draw_technique_editor()
 			ImGui::PopItemFlag();
 
 			// Display tooltip
-			if (!effect.errors.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
+			if ((fx_unused || !effect.errors.empty()) && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip))
 			{
 				if (ImGui::BeginTooltip())
 				{
+					if (fx_unused)
+					{
+						ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(sherbet::active_theme().text)); // 위에서 흐린 색을 밀어 둔 상태라 본문색을 다시 준다
+						ImGui::TextUnformatted("\xEC\xA7\x80\xEA\xB8\x88 \xED\x94\x84\xEB\xA6\xAC\xEC\x85\x8B\xEC\x9D\xB4 \xEC\x93\xB0\xEC\xA7\x80 \xEC\x95\x8A\xEB\x8A\x94 \xED\x9A\xA8\xEA\xB3\xBC\xEB\x9D\xBC \xEB\xAC\xB4\xEC\x8B\x9C\xED\x95\xB4\xEB\x8F\x84 \xEB\x8F\xBC\xEC\x9A\x94. \xED\x99\x94\xEB\xA9\xB4\xEC\x97\x90\xEB\x8A\x94 \xEC\x98\x81\xED\x96\xA5\xEC\x9D\xB4 \xEC\x97\x86\xEC\x96\xB4\xEC\x9A\x94."); // "지금 프리셋이 쓰지 않는 효과라 무시해도 돼요. 화면에는 영향이 없어요."
+						ImGui::PopStyleColor();
+						if (!effect.errors.empty())
+							ImGui::Separator();
+					}
 					parse_errors(effect.errors,
 						[](const std::string_view file, int line, const std::string_view message) {
 							if (file.empty())
@@ -11833,6 +12343,26 @@ void reshade::runtime::draw_technique_editor()
 				}
 
 				ImGui::EndPopup();
+			}
+
+			// SHERBET: 효과 한 줄 설명(sherbet_fxinfo.hpp) — "DPX 가 뭐예요" 문의가 반복됐다. 이름 옆에 흐리게,
+			// 자리가 모자라면 이름 아래 줄에. 모르는 파일은 아무것도 안 붙인다.
+			if (const char *const fx_desc = sherbet::fxinfo::describe(effect.source_file.filename().u8string()))
+			{
+				const float key_room = tech.toggle_key_data[0] != 0 ? 10.0f * ImGui::GetFontSize() : 0.0f;
+				const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - key_room; // 커서는 토글 다음 줄 맨 앞
+				const float spacing = _imgui_context->Style.ItemSpacing.x;
+				if (ImGui::GetItemRectMax().x + spacing + ImGui::CalcTextSize(fx_desc).x <= right)
+				{
+					ImGui::SameLine();
+					ImGui::TextDisabled("%s", fx_desc);
+				}
+				else
+				{
+					ImGui::Indent(ImGui::GetFrameHeight() * 2.0f);
+					ImGui::TextDisabled("%s", fx_desc);
+					ImGui::Unindent(ImGui::GetFrameHeight() * 2.0f);
+				}
 			}
 
 			if (tech.toggle_key_data[0] != 0)

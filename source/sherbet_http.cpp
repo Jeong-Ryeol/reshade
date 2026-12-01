@@ -6,6 +6,7 @@
 #include <chrono>
 #include <Windows.h>
 #include <WinInet.h>
+#include <netlistmgr.h> // SHERBET: internet_state() — 윈도우가 이미 아는 인터넷 연결 상태
 
 namespace
 {
@@ -36,6 +37,12 @@ namespace
 		const std::string *body, const char *content_type, const char *bearer,
 		DWORD timeout_ms, const body_sink &sink, bool &truncated)
 	{
+#ifdef SHERBET_UI_HARNESS
+		// 화면 점검 빌드 전용: 환경변수 SHERBET_UIH_NETFAIL 이 있으면 서버 대신 이 PC(127.0.0.1)로 보내
+		// "서버에 못 닿음" 을 흉내 낸다(밖으로 나가는 요청 없음). 배포 빌드에는 이 줄이 없다.
+		if (GetEnvironmentVariableW(L"SHERBET_UIH_NETFAIL", nullptr, 0) != 0)
+			host = L"127.0.0.1";
+#endif
 		const scoped_handle session = InternetOpenW(L"Sherbet", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
 		if (!session) return 0;
 
@@ -219,4 +226,30 @@ int sherbet::http::get_to_file(const wchar_t *host, const wchar_t *path, const w
 	}
 
 	return status;
+}
+
+sherbet::netdiag::internet sherbet::http::internet_state()
+{
+#ifdef SHERBET_UI_HARNESS
+	// 화면 점검 빌드 전용: SHERBET_UIH_NLM=offline/online 으로 윈도우 판정을 흉내 낸다(PC 인터넷을 끊지 않고 문구를 본다).
+	wchar_t uih[16] = {};
+	if (GetEnvironmentVariableW(L"SHERBET_UIH_NLM", uih, 16) != 0)
+		return wcscmp(uih, L"offline") == 0 ? sherbet::netdiag::internet::offline : sherbet::netdiag::internet::connected;
+#endif
+	// 워커 스레드에서만 부른다. 이미 다른 방식으로 초기화된 스레드면(RPC_E_CHANGED_MODE) 그대로 쓰고 해제하지 않는다.
+	const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	sherbet::netdiag::internet result = sherbet::netdiag::internet::unknown;
+	INetworkListManager *nlm = nullptr;
+	if (SUCCEEDED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&nlm))) && nlm != nullptr)
+	{
+		NLM_CONNECTIVITY c = NLM_CONNECTIVITY_DISCONNECTED;
+		if (SUCCEEDED(nlm->GetConnectivity(&c)))
+			result = (c & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) != 0
+				? sherbet::netdiag::internet::connected
+				: sherbet::netdiag::internet::offline;
+		nlm->Release();
+	}
+	if (SUCCEEDED(init))
+		CoUninitialize();
+	return result;
 }
