@@ -794,6 +794,7 @@
     <ClInclude Include="source\sherbet_crosshair.hpp" />
     <ClInclude Include="source\sherbet_adalarm.hpp" />
     <ClInclude Include="source\sherbet_afk.hpp" />
+    <ClInclude Include="source\sherbet_addon_compat.hpp" />
     <ClInclude Include="source\sherbet_ime.hpp" />
     <ClInclude Include="source\sherbet_sidenotice.hpp" />
     <ClInclude Include="source\sherbet_engine.hpp" />

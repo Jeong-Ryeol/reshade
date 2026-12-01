@@ -24,6 +24,7 @@
 #include "sherbet_update.hpp"
 #include "sherbet_license.hpp"
 #include "sherbet_paid.hpp"
+#include "sherbet_addon_compat.hpp"
 #include <stb_image.h> // 커스텀 조준점 PNG 로딩
 #include <fstream>
 #include <iterator> // std::istreambuf_iterator (조준점 파일 읽기)
@@ -3415,6 +3416,9 @@ void reshade::runtime::draw_gui()
 			for (const addon_info::overlay_callback &widget : info.overlay_callbacks)
 			{
 				if (widget.title == "OSD" ? show_splash_window : !_show_overlay)
+					continue;
+				// SHERBET: 순정 메뉴 창(###home 등)에 붙으려는 오버레이는 건너뛴다 — 여기엔 그 창이 없어 빈 창만 새로 생긴다.
+				if (sherbet::addon_compat::targets_stock_window(widget.title))
 					continue;
 
 				if (ImGui::Begin(widget.title.c_str(), nullptr, ImGuiWindowFlags_NoFocusOnAppearing))
