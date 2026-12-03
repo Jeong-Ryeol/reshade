@@ -5,6 +5,7 @@
 
 #include "input.hpp"
 #include "sherbet_ime.hpp"
+#include "sherbet_phone.hpp"
 #include "dll_log.hpp"
 #include "hook_manager.hpp"
 #include <atomic>
@@ -330,6 +331,17 @@ bool reshade::input::handle_window_message(const void *message_data)
 			input->_sherbet_ime_mode.store(mode, std::memory_order_relaxed);
 	};
 	const auto sherbet_ime_key = [&](UINT vk, bool key_up) {
+		// SHERBET: 휴대폰 커서(sherbet_phone.hpp) — 채팅이 열려 있다고 보는 중인지를 따로 따라간다. 키밀림 방지가
+		// 꺼져 있어도 돈다(그래서 아래 조기 반환보다 위다). 우리 메뉴가 키보드를 잡고 있을 때 누른 키는 게임에 안 가므로 안 센다.
+		if (!key_up && input->_sherbet_phone_enabled.load(std::memory_order_relaxed) && !input->is_blocking_keyboard_input() &&
+			GetWindowThreadProcessId(static_cast<HWND>(input->_window), nullptr) == GetCurrentThreadId())
+		{
+			sherbet::ime::chat_keys phone_keys;
+			for (int i = 0; i < sherbet::ime::kMaxChatKeys; ++i)
+				phone_keys.k[i] = input->_sherbet_ime_chat_vks[i].load(std::memory_order_relaxed);
+			input->_sherbet_phone_chat_open.store(
+				sherbet::phone::chat_after_key(input->_sherbet_phone_chat_open.load(std::memory_order_relaxed), phone_keys, vk), std::memory_order_relaxed);
+		}
 		if (!sherbet_ime_thread)
 			return;
 		const bool blocking = input->is_blocking_keyboard_input();

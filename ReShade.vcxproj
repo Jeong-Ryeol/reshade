@@ -798,6 +798,7 @@
     <ClInclude Include="source\sherbet_bganim.hpp" />
     <ClInclude Include="source\sherbet_addon_compat.hpp" />
     <ClInclude Include="source\sherbet_ime.hpp" />
+    <ClInclude Include="source\sherbet_phone.hpp" />
     <ClInclude Include="source\sherbet_sidenotice.hpp" />
     <ClInclude Include="source\sherbet_engine.hpp" />
     <ClInclude Include="source\sherbet_frametime.hpp" />

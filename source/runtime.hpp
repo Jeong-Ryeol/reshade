@@ -27,6 +27,7 @@
 #include "sherbet_layout.hpp"
 #include <array>
 #include "sherbet_ime.hpp"
+#include "sherbet_phone.hpp"
 #include <atomic>
 #include <thread>
 #include <chrono>
@@ -533,6 +534,14 @@ namespace reshade
 		float _sherbet_ime_whisper_intro = 0.0f;   // 놓기 화면이 뜬 뒤 흐른 시간(초) — 처음에 눈에 띄게 잡아 주는 연출용
 		sherbet::ime::move_hold _sherbet_ime_move_hold; // 귓속말 중 이동 키를 길게 눌렀는지(세션 상태)
 
+		// SHERBET: 휴대폰 커서(sherbet_phone.hpp) — K 로 휴대폰을 열면 왼쪽 Alt 를 대신 눌러 커서를 켠다(무료).
+		// 판정·키 보내기는 sherbet_phone_tick() 이 draw_gui() 앞부분(early-out 위)에서 매 프레임 한다.
+		bool _sherbet_phone_on = false;
+		sherbet::phone::state _sherbet_phone;  // 세션 상태(디스크에 안 남긴다)
+		int _sherbet_phone_cursor_seen = -1;   // 기록용 — 마지막으로 본 커서 상태(0/1), -1 = 아직 안 봄
+		int _sherbet_phone_log_left = 300;     // 기록용 — 한 번 켠 게임에서 남길 줄 수(로그가 불어나지 않게)
+		long long _sherbet_phone_check_at = 0; // 기록용 — Alt 를 보낸 뒤 커서가 떴는지 적을 시각. 0 = 없음
+
 		// SHERBET: 사이드공지(sherbet_sidenotice.hpp) — 단축키로 작은 창을 띄워 장소 몇 글자로 공지를 찾아
 		// Enter 면 채팅으로 바로 올리고(채팅 키 → Ctrl+V → Enter), 클릭하면 복사만 한다.
 		// 작은 창은 **오버레이를 연 채로 메인 창 대신** 그린다(_sherbet_side_quick) — 입력 막기·커서·Esc 닫기를
@@ -858,6 +867,7 @@ namespace reshade
 		void draw_gui_sidenotice();         // SHERBET: 「사이드공지」 탭
 		void sherbet_draw_side_quick();     // SHERBET: 단축키로 뜨는 작은 사이드공지 창
 		void sherbet_side_tick();           // SHERBET: 채팅으로 올리기 시간표(early-out 위에서 매 프레임)
+		void sherbet_phone_tick();          // SHERBET: 휴대폰 커서 — K 뒤에 왼쪽 Alt 보내기(early-out 위에서 매 프레임)
 		void sherbet_side_post(const std::string &text, bool send); // send=false 면 복사만
 		void sherbet_side_choose(const sherbet::sidenotice::entry &e, bool send); // 시간 칸이 있으면 먼저 시간을 묻는다
 		bool sherbet_side_any_unlocked() const;

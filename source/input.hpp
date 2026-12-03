@@ -263,6 +263,18 @@ namespace reshade
 		// 마지막으로 본 입력기 상태: -1 모름, 0 영문, 1 한글 (카드 상태 줄용)
 		int sherbet_ime_mode() const { return _sherbet_ime_mode.load(std::memory_order_relaxed); }
 
+		// SHERBET: 휴대폰 커서(sherbet_phone.hpp) — 채팅이 열려 있다고 보는 중인지를 키밀림 방지와 같은 규칙으로 따라간다
+		// (그 옵션이 꺼져 있어도). 창 스레드가 키를 누를 때마다 고치고 렌더 스레드가 읽는다. 켜져 있을 때만 따라간다.
+		void sherbet_phone_config(bool enabled)
+		{
+			_sherbet_phone_enabled.store(enabled, std::memory_order_relaxed);
+			if (!enabled)
+				_sherbet_phone_chat_open.store(false, std::memory_order_relaxed);
+		}
+		bool sherbet_phone_chat_open() const { return _sherbet_phone_chat_open.load(std::memory_order_relaxed); }
+		// 이동 키를 길게 눌렀다 — 채팅이 마우스로 닫힌 것으로 본다(렌더 스레드).
+		void sherbet_phone_chat_close() { _sherbet_phone_chat_open.store(false, std::memory_order_relaxed); }
+
 	private:
 		static bool is_keyboard_layout_german();
 
@@ -311,6 +323,8 @@ namespace reshade
 		std::atomic<bool> _sherbet_ime_whisper_on { false };
 		std::atomic<float> _sherbet_ime_whisper_area[4] = {}; // 귓속말 버튼 자리(화면 비율 x, y, w, h)
 		std::atomic<bool> _sherbet_ime_whisper_active { false }; // 창 스레드가 쓰고 렌더 스레드가 읽는다
+		std::atomic<bool> _sherbet_phone_enabled { false };   // SHERBET: 휴대폰 커서 — 켜져 있을 때만 채팅 상태를 따라간다
+		std::atomic<bool> _sherbet_phone_chat_open { false }; // 창 스레드가 쓰고 렌더 스레드가 읽는다(이동 키로 닫을 땐 렌더 스레드도 쓴다)
 		uint64_t _frame_count = 0; // Keep track of frame count to identify windows with a lot of rendering
 		std::wstring _text_input;
 		std::wstring _text_composition; // SHERBET: 조합 중인 글자 — 매 프레임 지우지 않는다(조합이 끝나야 지운다)

@@ -464,6 +464,7 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 	config.get("OVERLAY", "SherbetAdText", _sherbet_ad_text);
 	config.get("OVERLAY", "SherbetAfkOn", _sherbet_afk_on);
 	config.get("OVERLAY", "SherbetAfkMinutes", _sherbet_afk_minutes);
+	config.get("OVERLAY", "SherbetPhoneCursorOn", _sherbet_phone_on);
 	config.get("OVERLAY", "SherbetAdShow", _sherbet_ad_show);
 	config.get("OVERLAY", "SherbetAfkShow", _sherbet_afk_show);
 	config.get("OVERLAY", "SherbetTimerPos", _sherbet_timer_pos);
@@ -768,6 +769,7 @@ void reshade::runtime::save_config_gui(ini_file &config) const
 	config.set("OVERLAY", "SherbetAdText", _sherbet_ad_text);
 	config.set("OVERLAY", "SherbetAfkOn", _sherbet_afk_on);
 	config.set("OVERLAY", "SherbetAfkMinutes", _sherbet_afk_minutes);
+	config.set("OVERLAY", "SherbetPhoneCursorOn", _sherbet_phone_on);
 	config.set("OVERLAY", "SherbetAdShow", _sherbet_ad_show);
 	config.set("OVERLAY", "SherbetAfkShow", _sherbet_afk_show);
 	config.set("OVERLAY", "SherbetTimerPos", _sherbet_timer_pos);
@@ -1294,6 +1296,9 @@ void reshade::runtime::draw_gui()
 
 		// SHERBET: 사이드공지 — 채팅으로 올리기 시간표. 메뉴가 **닫힌 뒤에** 키를 보내야 하므로 early-out 위에서 돈다.
 		sherbet_side_tick();
+
+		// SHERBET: 휴대폰 커서 — K 로 휴대폰을 열면 왼쪽 Alt 를 대신 누른다. 누르는 순간은 메뉴가 닫힌 게임 중이라 early-out 위에서 돈다.
+		sherbet_phone_tick();
 
 		if (_show_overlay && !_ignore_shortcuts && _input->is_key_pressed(input::key_escape) &&
 			(_input_processing_mode == 2 || (_input_processing_mode == 1 && (_imgui_context->IO.WantCaptureMouse || _imgui_context->IO.WantCaptureKeyboard))) && !_imgui_context->IO.NavVisible)
@@ -7166,6 +7171,91 @@ void reshade::runtime::sherbet_side_tick()
 	}
 }
 
+// SHERBET: 휴대폰 커서(sherbet_phone.hpp) — K 로 휴대폰을 열면 왼쪽 Alt 를 대신 눌러 커서를 켠다.
+// 게임이 커서를 감추는 길은 둘이다: ShowCursor(FALSE)(플래그가 꺼진다) 와 SetCursor(nullptr)(핸들이 빈다).
+static bool sherbet_cursor_visible()
+{
+	CURSORINFO ci = {};
+	ci.cbSize = sizeof(ci);
+	return GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr;
+}
+
+// ⚠️ draw_gui() 앞부분(early-out 위)에서 매 프레임 부른다 — Alt 를 보내는 순간은 메뉴가 닫힌 게임 중이다.
+void reshade::runtime::sherbet_phone_tick()
+{
+	_input->sherbet_phone_config(_sherbet_phone_on);
+	// 꺼져 있으면 아무것도 안 읽는다. 단, 누르고 있는 Alt 가 있으면 떼고 나서 끝낸다.
+	if (!_sherbet_phone_on && _sherbet_phone.release_at == 0)
+	{
+		_sherbet_phone = sherbet::phone::state();
+		return;
+	}
+
+	const long long now = static_cast<long long>(GetTickCount64());
+	// 우리 메뉴가 받고 있는 키는 게임에 안 간다 — 세지 않는다.
+	const bool ours = _show_overlay || _input->is_blocking_keyboard_input();
+
+	// 채팅을 마우스로 닫았으면 Enter·Esc 가 안 온다 — 이동 키를 길게 누르면 채팅이 끝난 것으로 본다.
+	const bool move[sherbet::ime::kMoveKeys] = {
+		!ours && _input->is_key_down('W'), !ours && _input->is_key_down('A'), !ours && _input->is_key_down('S'), !ours && _input->is_key_down('D') };
+	if (sherbet::phone::chat_ended_by_moving(_sherbet_phone, now, _input->sherbet_phone_chat_open(), move))
+		_input->sherbet_phone_chat_close();
+
+	sherbet::phone::frame f;
+	f.enabled = _sherbet_phone_on;
+	// FPS 가 낮으면 한 프레임 사이에 눌렀다 뗀 키가 '눌림' 으로 안 보인다 — 그것도 누른 것으로 센다.
+	f.key_pressed = !ours && (_input->is_key_pressed(sherbet::phone::kPhoneKey) || _input->sherbet_is_key_tapped(sherbet::phone::kPhoneKey));
+	f.typing = _input->sherbet_phone_chat_open() || _input->sherbet_ime_whisper_active();
+	f.cursor_visible = sherbet_cursor_visible();
+	f.can_send = !_show_overlay && GetForegroundWindow() == static_cast<HWND>(get_hwnd());
+	f.modifier_down = _input->is_key_down(VK_SHIFT) || _input->is_key_down(VK_CONTROL) || _input->is_key_down(VK_MENU);
+
+	const bool was_waiting = _sherbet_phone.fire_at != 0;
+	const sherbet::phone::action act = sherbet::phone::tick(_sherbet_phone, now, f);
+
+	// 기록 — 구매자 PC 에서 안 될 때 ReShade.log 만 받아 보면 어디서 걸렸는지 알 수 있게 남긴다.
+	// 커서 상태를 읽을 수 있는지(휴대폰 커서가 윈도우 커서로 뜨는지)도 이 기록으로 확인한다. 줄 수는 한 번 켠 게임에서 300줄까지.
+	const auto note = [this](const char *what, const sherbet::phone::frame &at) {
+		if (_sherbet_phone_log_left <= 0)
+			return;
+		--_sherbet_phone_log_left;
+		log::message(log::level::info, "Sherbet phone cursor: %s (typing=%d cursor=%d can_send=%d modifier=%d)",
+			what, at.typing ? 1 : 0, at.cursor_visible ? 1 : 0, at.can_send ? 1 : 0, at.modifier_down ? 1 : 0);
+	};
+	// 커서 줄은 게임이 앞에 있고 메뉴가 닫혔을 때만(바탕화면에서 바뀌는 것은 볼 일이 없다), 그리고 200줄까지만 쓴다 —
+	// 커서가 깜빡거려 줄 수를 다 써 버리면 정작 K 기록이 안 남는다.
+	if (const int seen = f.cursor_visible ? 1 : 0; f.can_send && seen != _sherbet_phone_cursor_seen)
+	{
+		_sherbet_phone_cursor_seen = seen;
+		if (_sherbet_phone_log_left > 100)
+			note(seen ? "cursor shown" : "cursor hidden", f);
+	}
+	if (f.key_pressed)
+		note(_sherbet_phone.fire_at != 0 && !was_waiting ? "K pressed, waiting" : "K pressed, ignored", f);
+	if (was_waiting && _sherbet_phone.fire_at == 0 && act == sherbet::phone::action::none)
+		note("gave up", f);
+	if (_sherbet_phone_check_at != 0 && now >= _sherbet_phone_check_at)
+	{
+		_sherbet_phone_check_at = 0;
+		note("result after Alt", f);
+	}
+
+	if (act == sherbet::phone::action::none)
+		return;
+	if (act == sherbet::phone::action::press)
+	{
+		note("Alt sent", f);
+		_sherbet_phone_check_at = now + 500;
+	}
+
+	INPUT in = {};
+	in.type = INPUT_KEYBOARD;
+	in.ki.wVk = static_cast<WORD>(sherbet::phone::kCursorKey);
+	in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(sherbet::phone::kCursorKey, MAPVK_VK_TO_VSC));
+	in.ki.dwFlags = act == sherbet::phone::action::release ? KEYEVENTF_KEYUP : 0;
+	SendInput(1, &in, sizeof(INPUT));
+}
+
 // 렉카 쿨타임 한 줄 — 이름(그림 문자 뺀 것)과 오른쪽 글자('1:42' / '2분 지났어요').
 struct sherbet_side_cool_row
 {
@@ -7730,7 +7820,7 @@ void reshade::runtime::draw_gui_settings()
 	// 마켓 탭과 같은 알약이다. 켜져 있는 기능 수를 알약에 붙여, 들어가 보지 않아도 알 수 있게 한다.
 	// ⚠️ 번호는 config(SherbetSettingsSeg)에 저장된다 — 재배치하지 말 것.
 	{
-		const int on_tools = (_sherbet_mag_on ? 1 : 0) + ((_sherbet_ime_on && sherbet_feature_unlocked("imefix")) ? 1 : 0);
+		const int on_tools = (_sherbet_mag_on ? 1 : 0) + ((_sherbet_ime_on && sherbet_feature_unlocked("imefix")) ? 1 : 0) + (_sherbet_phone_on ? 1 : 0);
 		const int on_alarm = (_sherbet_alarm_on ? 1 : 0) + (_sherbet_ad_on ? 1 : 0) + (_sherbet_afk_on ? 1 : 0);
 		const int on_deco = (_sherbet_bg_on && sherbet_feature_unlocked("custompicture")) ? 1 : 0;
 		const auto seg_pill = [&](int idx, const char *name, int on_count) {
@@ -8100,6 +8190,21 @@ void reshade::runtime::draw_gui_settings()
 	}
 	sherbet::end_card();
 	} // imefix 열림
+
+	// SHERBET: 휴대폰 커서(sherbet_phone.hpp) — K 로 휴대폰을 열면 왼쪽 Alt 를 대신 눌러 커서를 켠다. 무료(잠금 없음).
+	// 판정·키 보내기는 sherbet_phone_tick() 이 early-out 위에서 한다. 여기는 켜고 끄기만.
+	ImGui::Spacing();
+	sherbet::begin_card("##set_phone");
+	{
+		if (card_head(ICON_FK_MOBILE "  " "\xED\x9C\xB4\xEB\x8C\x80\xED\x8F\xB0 \xEC\x97\xB4 \xEB\x95\x8C \xEC\xBB\xA4\xEC\x84\x9C \xEC\xBC\x9C\xEA\xB8\xB0", "##phone_on", &_sherbet_phone_on, // "휴대폰 열 때 커서 켜기"
+				_sherbet_phone_on
+					? "\xEC\xBC\x9C\xEC\xA7\x90 \xC2\xB7 K \xEB\x88\x84\xEB\xA5\xB4\xEB\xA9\xB4 \xEC\x99\xBC\xEC\xAA\xBD Alt \xEC\x9E\x90\xEB\x8F\x99" // "켜짐 · K 누르면 왼쪽 Alt 자동"
+					: "\xEA\xBA\xBC\xEC\xA7\x90", // "꺼짐"
+				_sherbet_phone_on))
+			modified = true;
+		sherbet_hint("K \xEB\xA1\x9C \xED\x9C\xB4\xEB\x8C\x80\xED\x8F\xB0\xEC\x9D\x84 \xEC\x97\xB4\xEB\xA9\xB4 \xEC\x99\xBC\xEC\xAA\xBD Alt \xEB\xA5\xBC \xEB\x8C\x80\xEC\x8B\xA0 \xEB\x88\x8C\xEB\x9F\xAC \xEB\xA7\x88\xEC\x9A\xB0\xEC\x8A\xA4 \xEC\xBB\xA4\xEC\x84\x9C\xEB\xA5\xBC \xEC\xBC\x9C \xEC\xA4\x98\xEC\x9A\x94. \xEC\xB1\x84\xED\x8C\x85\xEC\x9D\x84 \xEC\xB9\x98\xEB\x8A\x94 \xEC\xA4\x91\xEC\x9D\xB4\xEA\xB1\xB0\xEB\x82\x98 \xEC\xBB\xA4\xEC\x84\x9C\xEA\xB0\x80 \xEC\x9D\xB4\xEB\xAF\xB8 \xEB\x96\xA0 \xEC\x9E\x88\xEC\x9C\xBC\xEB\xA9\xB4 \xEB\x88\x84\xEB\xA5\xB4\xEC\xA7\x80 \xEC\x95\x8A\xEC\x95\x84\xEC\x9A\x94."); // "K 로 휴대폰을 열면 왼쪽 Alt 를 대신 눌러 마우스 커서를 켜 줘요. 채팅을 치는 중이거나 커서가 이미 떠 있으면 누르지 않아요."
+	}
+	sherbet::end_card();
 	}
 
 	// SHERBET: 알림 세그먼트 — 일일 알림·광고알리미·자리비움 알리미. 창이 넓으면 카드를 두 장씩 나란히 둔다.

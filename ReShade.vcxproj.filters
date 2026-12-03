@@ -836,6 +836,9 @@
     <ClInclude Include="source\sherbet_ime.hpp">
       <Filter>core\runtime</Filter>
     </ClInclude>
+    <ClInclude Include="source\sherbet_phone.hpp">
+      <Filter>core\runtime</Filter>
+    </ClInclude>
     <ClInclude Include="source\sherbet_sidenotice.hpp">
       <Filter>core\runtime</Filter>
     </ClInclude>
