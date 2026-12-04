@@ -57,7 +57,7 @@ namespace
 	// 영원히 고칠 수 없는 데드락이 생긴다 — 업데이트가 가장 필요한 순간에 못 받는다.
 	// `/auth/verify` 는 한 줄도 건드리지 않는다: 업데이트 실패는 회복 가능하지만
 	// 로그인 실패는 제품이 죽는다.
-	constexpr wchar_t kHost[] = L"wonryeol.asuscomm.com";
+	constexpr wchar_t kHost[] = L"sherbet.pve.co.kr";
 	constexpr const char *kManifestPath = "/sherbet-auth/update/manifest";
 
 // 주기적 재확인 간격(초). 5분.

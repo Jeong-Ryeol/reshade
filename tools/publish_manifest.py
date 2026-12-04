@@ -16,8 +16,8 @@
    클라의 json_string 은 따옴표 문자열만 읽으므로, **응답**이 문자열이면 정상이다.
 
 발행 후 확인(둘 다 '정상' 이어야 한다):
-    curl -s "https://wonryeol.asuscomm.com/sherbet-auth/update/manifest?arch=x64&cur=<이전버전>"
-    curl -s "https://wonryeol.asuscomm.com/sherbet-auth/update/manifest?arch=x86&cur=<이전버전>"
+    curl -s "https://sherbet.pve.co.kr/sherbet-auth/update/manifest?arch=x64&cur=<이전버전>"
+    curl -s "https://sherbet.pve.co.kr/sherbet-auth/update/manifest?arch=x86&cur=<이전버전>"
   확인 항목 4개: version 갱신 / size 가 문자열 / allow_downgrade 가 진짜 불리언 /
   min_version 키 없음. (arch 값은 x64·x86 이고, 공개 경로엔 /sherbet-auth 접두사가 붙는다.)
 """
@@ -28,7 +28,7 @@ import sys
 import urllib.request
 
 # ── 릴리스마다 여기 두 개만 고친다 ──────────────────────────────────────────
-VERSION = "1.16.1"
+VERSION = "1.16.2"
 # ⚠️ 알림 문구에 「 」 를 쓰지 말 것. 폰트 아틀라스에 없어서 인게임에 **물음표로 찍힌다**
 # (1.6.9 에서 실제로 겪음: "새 ?사격 훈련? 탭"). 코드베이스 관례대로 '작은따옴표' 를 쓴다.
 # · — 는 폰트에 있으니 써도 된다.
@@ -44,11 +44,10 @@ AUTH_GATE = b"SHERBET-BUILD-ONLINE-AUTH-ON"
 TAG = f"sherbet-{VERSION}"
 BASE = f"https://github.com/Jeong-Ryeol/reshade/releases/download/{TAG}"
 
-# ⚠️ 홈서버는 **내부 IP 직결**. DDNS(wonryeol.asuscomm.com)로 파일을 보내면
-#    헤어핀 NAT 때문에 전송이 중간에 잘린다(6MB 가 255KB 에서 끊긴 적 있음).
+# 서버: AWS Lightsail main-server (2026-12-05 홈서버에서 이전).
 SSH = [
     "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-    "-o", "ConnectTimeout=10", "wonryeol5336-server@192.168.50.95",
+    "-o", "ConnectTimeout=10", "ubuntu@3.37.65.195",
 ]
 
 

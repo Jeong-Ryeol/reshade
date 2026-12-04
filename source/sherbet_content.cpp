@@ -12,7 +12,7 @@
 
 namespace
 {
-	constexpr wchar_t kHost[] = L"wonryeol.asuscomm.com";
+	constexpr wchar_t kHost[] = L"sherbet.pve.co.kr";
 	constexpr wchar_t kContentPath[] = L"/sherbet-auth/content/me";
 	const std::string kFilePathPrefix = "/sherbet-auth/content/file/";
 

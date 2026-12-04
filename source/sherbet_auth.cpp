@@ -17,7 +17,7 @@
 
 namespace
 {
-	constexpr wchar_t kHost[] = L"wonryeol.asuscomm.com";
+	constexpr wchar_t kHost[] = L"sherbet.pve.co.kr";
 	constexpr wchar_t kStartPath[]  = L"/sherbet-auth/auth/start";
 	constexpr wchar_t kVerifyPath[] = L"/sherbet-auth/auth/verify";
 	const std::string kPollBase     = "/sherbet-auth/auth/poll?state=";

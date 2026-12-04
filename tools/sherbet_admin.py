@@ -25,7 +25,7 @@ import sys
 import tempfile
 
 # ------------------------------------------------------------------ 설정
-SSH_HOST = "wonryeol5336-server@wonryeol.asuscomm.com"
+SSH_HOST = "ubuntu@3.37.65.195"
 CONTENT = "~/sherbet-auth/content"
 THEMES = f"{CONTENT}/themes.json"
 PRESETS = f"{CONTENT}/presets.json"

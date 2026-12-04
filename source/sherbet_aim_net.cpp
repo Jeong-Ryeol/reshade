@@ -9,7 +9,7 @@
 
 namespace
 {
-	constexpr wchar_t kHost[] = L"wonryeol.asuscomm.com";
+	constexpr wchar_t kHost[] = L"sherbet.pve.co.kr";
 	constexpr wchar_t kScorePath[] = L"/sherbet-auth/aim/score";
 
 	// "서버가 사용 불가" 와 "거부당함" 을 구별해서 보여준다. 뭉뚱그리면 사용자가
