@@ -106,6 +106,113 @@ namespace sherbet
 			return moved;
 		}
 
+		// ── 채팅을 열기 전에 조합된 글자 ─────────────────────────────────────
+		// 게임 중에 입력기가 한글인 순간이 있다(Enter 를 떼기 전에 다시 T 를 누르는 연타, 아래 stuck 의 경우).
+		// 그때 누른 이동 키와 채팅 키(T=ㅅ)는 입력기 안에서 조합된다. 파이브엠은 채팅 창이 뜨기 전에 온 조합을 채팅에
+		// 넘기지 않지만 조합은 입력기에 남아 있어서, 채팅을 열고 처음 누르는 키에 딸려 들어간다 — 게임 중에 ㅇㅓ 를
+		// 누르고 T 로 채팅을 열면 빈칸이다가 '1' 을 누를 때 '엇1' 이 된다(정렬 신고. 시험판 기록에서 확인: T 가
+		// 입력기에 먹힌 채 열린 채팅에서 'ㅅ' 이 조합 중이었다).
+		// 대응: 채팅을 **게임 중에** 열면, 채팅 키를 뗄 때(또는 다른 키를 누를 때)까지 프레임 신호마다 입력기 조합을
+		// 버린다. 그 뒤에 치는 글자부터가 채팅이다.
+		// ⚠️ 조합은 **키 메시지 밖에서만**(렌더 스레드가 프레임마다 보내는 신호를 처리할 때) 버린다. 입력기가 먹은 키를
+		//    우리가 판단하는 그 자리에서 버리면 입력기가 망가진다 — 그 뒤로 한글 키를 먹기만 하고 글자를 내놓지 않아
+		//    채팅에 한글이 안 쳐지고 스페이스만 쳐졌다(정렬 실측 2026-12-11. 다른 창에 갔다 와야 풀렸다).
+		//    그래서 stale_on_key 는 상태만 바꾸고, 버리라는 답은 stale_on_tick 만 한다.
+		// ⚠️ 게임 중에 열 때만 한다(stale_in_game). 커서가 보이는 창(휴대폰·메뉴)의 입력칸에서 한글을 치다가 누른
+		//    ㅅ(T)을 채팅 열기로 잘못 보면 치던 글자를 지워 버린다.
+		//    - 마우스 커서가 숨겨져 있다 = 게임 중이다.
+		//    - Enter·Esc 를 아직 안 뗐다 = 방금 채팅을 닫고 바로 다시 여는 연타다. 닫힌 채팅의 커서가 아직 보일 수 있어 따로 본다.
+		inline bool stale_in_game(bool cursor_hidden, bool closing_key_held) { return cursor_hidden || closing_key_held; }
+		struct stale
+		{
+			unsigned int opener = 0; // 채팅을 연 키. 0 = 안 하는 중
+			bool released = false;   // 그 키를 뗐다 — 다음 프레임 신호에서 한 번 더 버리고 끝낸다
+		};
+		inline bool stale_running(const stale &s) { return s.opener != 0; }
+		// 키 이벤트마다 부른다(was_open·open = 그 키를 판단하기 전·후의 chat_open, gameplay = stale_in_game).
+		// 같은 키가 두 번 와도(raw input + WM_KEYDOWN) 결과가 같다.
+		inline void stale_on_key(stale &s, bool was_open, bool open, bool gameplay, unsigned int vk, bool key_up)
+		{
+			if (!was_open && open)
+			{
+				s.opener = gameplay ? vk : 0;
+				s.released = false;
+				return;
+			}
+			if (s.opener == 0)
+				return;
+			if (!open)
+			{
+				s = stale();
+				return;
+			}
+			if (key_up)
+			{
+				if (vk == s.opener)
+					s.released = true;
+				return; // 다른 키(달리던 이동 키)를 뗀 것은 상관없다
+			}
+			if (vk == s.opener && !s.released)
+				return;  // 채팅 키를 누르고 있어 반복된다 — 아직 채팅을 여는 중이다
+			s = stale(); // 다른 키를 눌렀다 — 여기부터는 채팅에 치는 글자다. 더는 버리지 않는다
+		}
+		// 프레임 신호마다 부른다. 참이면 호출자가 입력기 조합을 버린다.
+		inline bool stale_on_tick(stale &s)
+		{
+			if (s.opener == 0)
+				return false;
+			if (s.released)
+				s = stale();
+			return true;
+		}
+
+		// ── 게임 중인데 입력기가 한글이다 ─────────────────────────────────────
+		// 다른 프로그램에서 한글을 치다 게임으로 돌아오면 입력기는 한글인데, 게임 창의 입력기 상태는 '영문' 이라고 읽힌다
+		// (정렬 PC 시험판 기록 2026-12-11: 돌아온 뒤 4분 동안 이동 키가 전부 입력기에 먹혔고, 그사이 읽은 값은 계속 영문).
+		// 읽은 값이 영문이면 영문 전환은 '이미 영문' 이라 아무것도 안 하므로 그대로 한글로 남는다.
+		// 그래서 읽은 값 대신 **증거**를 본다: 게임 중에 누른 글자 키를 입력기가 먹었으면(VK_PROCESSKEY) 한글이다.
+		// 그러면 다음 프레임 신호에서 영문으로 되돌린다(호출자가 읽은 값을 믿지 않고 실제로 한 번 바꾼다).
+		// ⚠️ 게임 중일 때만: 채팅이 닫혀 있고, 커서가 숨겨져 있고(커서가 보이는 창의 입력칸은 손대지 않는다),
+		//    한/영 키를 직접 누른 적이 없을 때(일부러 바꾼 것은 되돌리지 않는다).
+		// ⚠️ 되돌리기가 안 먹는데 매번 다시 하면 이동 키마다 입력기를 건드리게 된다 — kStuckEverySeconds 에 한 번,
+		//    kStuckTries 번까지만. 입력기를 우리가 바꾸면(채팅 열기·닫기·게임으로 돌아옴) 처음부터 다시 센다(stuck_reset).
+		constexpr int kStuckTries = 3;
+		constexpr double kStuckEverySeconds = 1.0;
+		struct stuck
+		{
+			bool manual = false;  // 한/영 키를 직접 눌렀다
+			bool pending = false; // 다음 프레임 신호에서 되돌린다
+			int tries = 0;
+			double next = 0.0;    // 이 시각 전에는 다시 걸지 않는다
+		};
+		inline void stuck_reset(stuck &s) { s = stuck(); }
+		// 채팅이 닫혀 있고 메뉴가 키보드를 안 잡았을 때 **누른** 키마다 부른다. eaten = 입력기가 그 키를 먹었다.
+		// 시각은 호출자가 넣는다(단조 시계, 초). 같은 키가 두 번 와도 결과가 같다.
+		inline void stuck_on_key_down(stuck &s, unsigned int vk, bool eaten, bool cursor_hidden, double now)
+		{
+			if (vk == kVkHangul)
+			{
+				s.manual = true;
+				s.pending = false;
+				return;
+			}
+			if (eaten && vk >= 'A' && vk <= 'Z' && cursor_hidden && !s.manual && s.tries < kStuckTries && now >= s.next)
+				s.pending = true;
+		}
+		// 프레임 신호마다 부른다. 참이면 호출자가 입력기를 영문으로 되돌린다.
+		// in_game = 지금도 채팅이 닫혀 있고 메뉴가 키보드를 안 잡았다(걸어 둔 사이 채팅을 열었으면 안 한다).
+		inline bool stuck_on_tick(stuck &s, bool in_game, double now)
+		{
+			if (!s.pending)
+				return false;
+			s.pending = false;
+			if (!in_game)
+				return false;
+			++s.tries;
+			s.next = now + kStuckEverySeconds;
+			return true;
+		}
+
 		// Shift·Alt 상태를 따라간다. 막혀 있어도(메뉴) 따라가야 떼기를 놓쳐 눌린 채 남지 않는다.
 		// ⚠️ Shift+Alt 는 윈도우 기본 자판 전환 단축키(왼쪽 Alt+Shift)다. 영어 자판을 같이 깔아 둔 사람은
 		//    파이브엠에서 Shift+Alt(1인칭 전환 등)를 누를 때 한국어 자판으로 넘어가 한글이 된다(구매자 신고).

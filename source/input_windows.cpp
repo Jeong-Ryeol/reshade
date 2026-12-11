@@ -170,6 +170,84 @@ static int sherbet_ime_switch(HWND hwnd, int korean)
 	return mode;
 }
 
+// SHERBET: 시험판 전용 기록(/DSHERBET_IME_TRACE=1 — 배포 빌드에는 들어가지 않는다). 입력기를 언제 바꿨고 게임 중에
+// 어떤 키가 입력기에 먹혔는지 ReShade.log 에 남긴다. 이 기능은 게임 안에서만 재현돼서, 추측 대신 이 기록을 보고 고친다.
+// ⚠️ 채팅에 친 내용은 남기지 않는다 — 채팅이 열려 있는 동안의 글자 키와 글자는 적지 않는다.
+#ifdef SHERBET_IME_TRACE
+#define SHERBET_IME_LOG(...) reshade::log::message(reshade::log::level::info, "[ime] " __VA_ARGS__)
+#else
+#define SHERBET_IME_LOG(...) ((void)0)
+#endif
+
+#ifdef SHERBET_IME_TRACE
+// 입력기 컨텍스트가 답하는 값 그대로(맨 위 비트 = 열림, 나머지 = 변환 모드). 컨텍스트가 없으면 FFFFFFFF.
+static unsigned int sherbet_ime_raw(HWND hwnd)
+{
+	if (const HWND focus = GetFocus(); focus != nullptr)
+		hwnd = focus;
+	const HIMC himc = ImmGetContext(hwnd);
+	if (himc == nullptr)
+		return 0xFFFFFFFFu;
+	DWORD conv = 0, sentence = 0;
+	ImmGetConversionStatus(himc, &conv, &sentence);
+	const unsigned int raw = (ImmGetOpenStatus(himc) ? 0x80000000u : 0u) | (conv & 0x7FFFFFFFu);
+	ImmReleaseContext(hwnd, himc);
+	return raw;
+}
+#endif
+
+// SHERBET: 채팅을 열기 전에 조합된 글자(sherbet_ime.hpp 의 stale) — 입력기에 조합 중인 글자가 있으면 버린다.
+// 조합이 없으면 입력기를 건드리지 않는다.
+// ⚠️ 창 스레드에서, **키 메시지 밖(프레임 신호)에서만** 부른다. 입력기가 먹은 키를 처리하는 도중에 버리면 입력기가
+//    그 뒤로 키를 먹기만 하고 글자를 내놓지 않는다(sherbet_ime.hpp 의 stale 주석).
+static void sherbet_ime_drop_composition(HWND hwnd)
+{
+	if (const HWND focus = GetFocus(); focus != nullptr)
+		hwnd = focus;
+	const HIMC himc = ImmGetContext(hwnd);
+	if (himc == nullptr)
+		return;
+	if (const LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0); bytes > 0)
+	{
+		[[maybe_unused]] const BOOL ok = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+		SHERBET_IME_LOG("drop composing bytes=%ld ok=%d left=%ld", bytes, ok, ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0));
+	}
+	ImmReleaseContext(hwnd, himc);
+}
+
+// SHERBET: 게임 중인데 입력기가 실제로는 한글일 때(sherbet_ime.hpp 의 stuck) 영문으로 되돌린다.
+// 이때 이 창의 입력기 컨텍스트는 이미 '영문' 이라고 답해서 sherbet_ime_switch(0) 은 아무것도 안 한다. 여기서는 그 값을
+// 믿지 않는다: 조합 중인 글자를 버리고, 한글→영문으로 **실제로 한 번** 바꾸고, 입력기를 닫는다(윈도우가 한글 입력기의
+// 한/영 단축키를 처리하는 것과 같은 모양 — 영문이면 닫힘). 채팅을 열 때는 sherbet_ime_switch(1) 이 다시 연다.
+// ⚠️ 창 스레드에서, 키 메시지 밖(프레임 신호)에서만 부른다.
+static void sherbet_ime_force_english(HWND hwnd)
+{
+	if (const HWND focus = GetFocus(); focus != nullptr)
+		hwnd = focus;
+	const HIMC himc = ImmGetContext(hwnd);
+	if (himc == nullptr)
+		return;
+	if (ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0) > 0)
+		ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+	DWORD conv = 0, sentence = 0;
+	if (ImmGetConversionStatus(himc, &conv, &sentence))
+	{
+		const DWORD english = conv & ~static_cast<DWORD>(IME_CMODE_NATIVE | IME_CMODE_FULLSHAPE);
+		ImmSetConversionStatus(himc, english | IME_CMODE_NATIVE, sentence);
+		ImmSetConversionStatus(himc, english, sentence);
+	}
+	if (ImmGetOpenStatus(himc))
+		ImmSetOpenStatus(himc, FALSE);
+	ImmReleaseContext(hwnd, himc);
+}
+
+// SHERBET: 게임 중인가 — 마우스 커서가 숨겨져 있다. 파이브엠은 커서를 쓰는 창(휴대폰·메뉴)을 띄울 때 ShowCursor 로 커서를 켠다.
+static bool sherbet_cursor_hidden()
+{
+	CURSORINFO ci = { sizeof(ci) };
+	return GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) == 0;
+}
+
 // SHERBET: 한글 확정 글자가 메시지 큐를 안 거치고 창 프로시저로 **바로 전달**되는 경우를 잡는다.
 // 실측(테스트 창으로 오버레이가 키보드를 잡은 상태 흉내): 글자를 이어 치다 확정되면 WM_IME_COMPOSITION(결과)이
 // 큐로 오지만, **스페이스·Enter 로 확정**하면 SendMessage 로 창 프로시저에 바로 간다. 보통은 DefWindowProc 가
@@ -195,7 +273,8 @@ void reshade::input::sherbet_ime_kick_if_pending()
 	const bool pending =
 		_sherbet_ime_korean_requested.load(std::memory_order_relaxed) ||
 		_sherbet_ime_restore_requested.load(std::memory_order_relaxed) ||
-		(_sherbet_ime_english_requested.load(std::memory_order_relaxed) && _sherbet_ime_enabled.load(std::memory_order_relaxed));
+		((_sherbet_ime_english_requested.load(std::memory_order_relaxed) || _sherbet_ime_tick_wanted.load(std::memory_order_relaxed)) &&
+			_sherbet_ime_enabled.load(std::memory_order_relaxed));
 	if (pending)
 		PostMessageW(static_cast<HWND>(_window), kick, 0, 0);
 }
@@ -327,8 +406,13 @@ bool reshade::input::handle_window_message(const void *message_data)
 	const bool sherbet_ime_thread = input->_sherbet_ime_enabled.load(std::memory_order_relaxed) &&
 		GetWindowThreadProcessId(static_cast<HWND>(input->_window), nullptr) == GetCurrentThreadId();
 	const auto sherbet_ime_apply = [&](int want) {
-		if (const int mode = sherbet_ime_switch(details.hwnd, want); mode >= 0) // -1(입력기 없는 창)로 덮지 않는다
+#ifdef SHERBET_IME_TRACE
+		const unsigned int raw_before = sherbet_ime_raw(details.hwnd);
+#endif
+		const int mode = sherbet_ime_switch(details.hwnd, want);
+		if (mode >= 0) // -1(입력기 없는 창)로 덮지 않는다
 			input->_sherbet_ime_mode.store(mode, std::memory_order_relaxed);
+		SHERBET_IME_LOG("apply want=%d mode=%d raw=%08X->%08X msg=%04X", want, mode, raw_before, sherbet_ime_raw(details.hwnd), details.message);
 	};
 	const auto sherbet_ime_key = [&](UINT vk, bool key_up) {
 		// SHERBET: 휴대폰 커서(sherbet_phone.hpp) — 채팅이 열려 있다고 보는 중인지를 따로 따라간다. 키밀림 방지가
@@ -345,6 +429,8 @@ bool reshade::input::handle_window_message(const void *message_data)
 		if (!sherbet_ime_thread)
 			return;
 		const bool blocking = input->is_blocking_keyboard_input();
+		const bool was_chat_open = input->_sherbet_ime_chat_open;
+		const bool was_closing_key_held = input->_sherbet_ime_english_on_release; // Enter·Esc 를 누르고 아직 안 뗐다
 		sherbet::ime::chat_keys chat_keys;
 		static_assert(sherbet::ime::kMaxChatKeys == reshade::input::kSherbetImeMaxChatKeys, "chat key count mismatch");
 		for (int i = 0; i < sherbet::ime::kMaxChatKeys; ++i)
@@ -364,6 +450,40 @@ bool reshade::input::handle_window_message(const void *message_data)
 		input->_sherbet_ime_alt_shift = st.alt_shift;
 		input->_sherbet_ime_whisper = st.whisper;
 		input->_sherbet_ime_whisper_active.store(st.whisper, std::memory_order_relaxed);
+		{
+			// 채팅을 게임 중에 막 열었으면 그 전에 조합된 글자를 버리기 시작한다(sherbet_ime.hpp 의 stale).
+			// ⚠️ 여기서는 상태만 바꾼다. 버리는 것은 아래 프레임 신호에서 한다 — 입력기가 먹은 키를 판단하는 이 자리에서
+			//    버리면 입력기가 망가진다.
+			const bool gameplay = !was_chat_open && st.chat_open && sherbet::ime::stale_in_game(sherbet_cursor_hidden(), was_closing_key_held);
+			sherbet::ime::stale_on_key(input->_sherbet_ime_stale, was_chat_open, st.chat_open, gameplay, vk, key_up);
+			// 게임 중인데 입력기가 한글이다(sherbet_ime.hpp 의 stuck) — 게임 중에 누른 글자 키가 입력기에 먹혔으면
+			// 다음 프레임 신호에서 영문으로 되돌린다. 입력기를 우리가 바꾸는 키면 처음부터 다시 센다.
+			const bool eaten = !key_up && details.wParam == VK_PROCESSKEY;
+			if (act != sherbet::ime::action::none)
+				sherbet::ime::stuck_reset(input->_sherbet_ime_stuck);
+			else if (!key_up && !blocking && !was_chat_open && !st.chat_open)
+				sherbet::ime::stuck_on_key_down(input->_sherbet_ime_stuck, vk, eaten, eaten && sherbet_cursor_hidden(), static_cast<double>(GetTickCount64()) / 1000.0);
+			input->_sherbet_ime_tick_wanted.store(sherbet::ime::stale_running(input->_sherbet_ime_stale) || input->_sherbet_ime_stuck.pending, std::memory_order_relaxed);
+#ifdef SHERBET_IME_TRACE
+			if (was_chat_open != st.chat_open || act != sherbet::ime::action::none ||
+				vk == sherbet::ime::kVkReturn || vk == sherbet::ime::kVkEscape || vk == sherbet::ime::kVkHangul || vk == sherbet::ime::kVkMenu || vk == sherbet::ime::kVkRMenu)
+			{
+				SHERBET_IME_LOG("key vk=%u %s chat=%d->%d act=%d eaten=%d cursor_hidden=%d closing_held=%d", vk, key_up ? "up" : "down", was_chat_open, st.chat_open,
+					static_cast<int>(act), eaten, sherbet_cursor_hidden(), was_closing_key_held);
+			}
+			else if (eaten && !blocking && !st.chat_open)
+			{
+				// 게임 중인데 키가 입력기에 먹혔다. 되돌리기를 건 때는 매번, 아니면 2초에 한 번만 적는다.
+				static ULONGLONG s_last_eaten = 0;
+				if (const ULONGLONG now = GetTickCount64(); input->_sherbet_ime_stuck.pending || now - s_last_eaten >= 2000)
+				{
+					s_last_eaten = now;
+					SHERBET_IME_LOG("eaten in game vk=%u cursor_hidden=%d manual=%d tries=%d pending=%d raw=%08X", vk, sherbet_cursor_hidden(),
+						input->_sherbet_ime_stuck.manual, input->_sherbet_ime_stuck.tries, input->_sherbet_ime_stuck.pending, sherbet_ime_raw(details.hwnd));
+				}
+			}
+#endif
+		}
 		const int want = act == sherbet::ime::action::to_korean ? 1 : act == sherbet::ime::action::to_english ? 0 : -1;
 		if (want >= 0 || (key_up && sherbet::ime::reads_ime(vk, chat_keys)))
 			sherbet_ime_apply(want);
@@ -402,6 +522,10 @@ bool reshade::input::handle_window_message(const void *message_data)
 		input->_sherbet_ime_english_on_release = false;
 		input->_sherbet_ime_whisper = false;
 		input->_sherbet_ime_whisper_active.store(false, std::memory_order_relaxed);
+		input->_sherbet_ime_stale = sherbet::ime::stale();
+		sherbet::ime::stuck_reset(input->_sherbet_ime_stuck);
+		input->_sherbet_ime_tick_wanted.store(false, std::memory_order_relaxed);
+		SHERBET_IME_LOG("english requested (menu closed / came back to the game)");
 		sherbet_ime_apply(0);
 	}
 	// 사이드공지 작은 창이 열렸다(렌더 스레드가 요청) — 메뉴가 키보드를 잡고 있어도 한글로 바꾼다.
@@ -425,6 +549,25 @@ bool reshade::input::handle_window_message(const void *message_data)
 				sherbet_ime_apply(input->_sherbet_ime_saved_mode);
 			input->_sherbet_ime_saved_mode = -1;
 		}
+	}
+	// SHERBET: 프레임 신호 — 입력기 조합을 버리거나 입력기를 되돌리는 일은 전부 여기서(키 메시지 밖에서) 한다.
+	if (sherbet_kick && sherbet_ime_thread)
+	{
+		const bool blocking = input->is_blocking_keyboard_input();
+		// 채팅을 열기 전에 조합된 글자(sherbet_ime.hpp 의 stale) — 채팅 키 글자(T=ㅅ)는 그 키를 판단한 **뒤에** 조합에
+		// 들어온다. 그래서 채팅 키를 누르고 있는 동안은 프레임마다, 뗀 뒤에 한 번 더 버린다.
+		if (blocking)
+			input->_sherbet_ime_stale = sherbet::ime::stale(); // 우리 메뉴가 키보드를 잡았다 — 채팅이 아니다
+		else if (sherbet::ime::stale_on_tick(input->_sherbet_ime_stale))
+			sherbet_ime_drop_composition(details.hwnd);
+		// 게임 중인데 입력기가 한글이다(sherbet_ime.hpp 의 stuck) — 영문으로 되돌리고, 바뀐 뒤 상태를 읽어 표시를 갱신한다.
+		if (sherbet::ime::stuck_on_tick(input->_sherbet_ime_stuck, !blocking && !input->_sherbet_ime_chat_open, static_cast<double>(GetTickCount64()) / 1000.0))
+		{
+			SHERBET_IME_LOG("stuck: force english try=%d raw=%08X", input->_sherbet_ime_stuck.tries, sherbet_ime_raw(details.hwnd));
+			sherbet_ime_force_english(details.hwnd);
+			sherbet_ime_apply(-1);
+		}
+		input->_sherbet_ime_tick_wanted.store(sherbet::ime::stale_running(input->_sherbet_ime_stale) || input->_sherbet_ime_stuck.pending, std::memory_order_relaxed);
 	}
 	if (sherbet_kick)
 		return true; // 신호는 요청 처리용 — 게임에 보내지 않는다

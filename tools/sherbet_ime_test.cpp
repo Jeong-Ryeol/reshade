@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdio>
 #include <iterator>
+#include <string>
 
 using namespace sherbet::ime;
 
@@ -345,8 +346,400 @@ static void test_whisper_move_hold()
 	assert(moved_out_of_whisper(h4, 5.45, true, w));
 }
 
+// ── 채팅을 열기 전에 조합된 글자 · 게임 중인데 입력기가 한글이다 ──
+// 입력기와 파이브엠 채팅 흉내. 순서와 성질은 시험판 기록(2026-12-11, 정렬 PC)에서 본 그대로다:
+//  1) 입력기가 키를 먼저 본다 — 한글 상태에서 누른 글자 키는 먹고, 숫자 같은 키는 조합을 **그 자리에서 확정**한 뒤 통과시킨다.
+//  2) 그다음 우리가 키를 판단한다.
+//  3) 먹힌 글자 키는 그 **뒤에** 조합에 들어간다.
+//  4) 먹힌 키를 판단하는 도중(2 와 3 사이)에 조합을 버리면 입력기가 망가진다 — 그 뒤로 글자 키를 먹기만 하고
+//     글자를 내놓지 않는다. 프레임 신호에서 버리는 것은 괜찮다.
+//  5) 다른 프로그램에서 한글로 두고 돌아오면 입력기는 한글인데 읽은 값은 영문이다. 읽은 값이 영문이면 영문 전환은
+//     아무것도 안 한다 — 실제로 한 번 바꿔야 영문이 된다.
+// 확정된 글자와 통과한 글자는 채팅 창이 떠 있을 때만 채팅칸에 들어간다(뜨기 전 것은 게임이 버린다).
+// 조합은 자모를 이어 붙이기만 한다 — 검사하는 것은 '채팅칸에 무엇이 들어갔나' 와 '게임 중에 입력기가 영문인가' 다.
+struct fake_game
+{
+	bool drop_in_key = false; // 참 = 처음 시험판(채팅 키를 판단하는 자리에서 조합을 버렸다)
+	bool no_drop = false;     // 참 = 고치기 전(조합을 안 버린다)
+	bool korean = false;      // 입력기가 실제로 한글 상태
+	bool reads_korean = false; // 입력기 상태를 읽으면 나오는 값
+	bool broken = false;      // 입력기가 망가졌다(4)
+	bool cursor = false;      // 마우스 커서가 보인다(휴대폰·메뉴 같은 창)
+	bool chat_focus = false;  // 채팅 창이 떴다
+	bool in_key = false;      // 먹힌 키를 판단하는 중
+	double now = 0.0;
+	int forced = 0;           // 영문으로 되돌린 횟수
+	std::wstring composing;   // 입력기 안에서 조합 중인 글자
+	std::wstring chat;        // 채팅칸에 들어간 글자
+	state st;
+	stale sl;
+	stuck sk;
+
+	void commit()
+	{
+		if (chat_focus)
+			chat += composing;
+		composing.clear();
+	}
+	void drop()
+	{
+		if (no_drop || composing.empty())
+			return;
+		composing.clear();
+		if (in_key)
+			broken = true;
+	}
+	// 입력기를 바꾼다 — 읽은 값이 이미 그 값이면 아무 일도 없다(5).
+	void set_mode(bool want_korean)
+	{
+		if (reads_korean == want_korean)
+			return;
+		reads_korean = korean = want_korean;
+		if (!korean && !composing.empty())
+			commit(); // 영문으로 바뀌면 조합은 확정된다
+	}
+	// 다른 프로그램에서 한글로 두고 돌아왔다(5).
+	void come_back_in_korean()
+	{
+		korean = true;
+		reads_korean = false;
+		stuck_reset(sk);
+		set_mode(false); // 돌아오면 영문 요청 — 읽은 값이 영문이라 아무 일도 없다
+	}
+	// jamo = 그 키의 한글 자모(없으면 0), ascii = 영문 상태에서 들어가는 글자(없으면 0)
+	void key_down(unsigned int vk, wchar_t jamo, wchar_t ascii)
+	{
+		const bool eaten = korean && jamo != 0;
+		if (!eaten && !composing.empty())
+			commit();
+		const bool was_open = st.chat_open;
+		const bool closing_key_held = st.english_on_release;
+		const action act = on_key_down(st, true, true, 'T', vk, false, false);
+		in_key = eaten;
+		stale_on_key(sl, was_open, st.chat_open, !was_open && st.chat_open && stale_in_game(!cursor, closing_key_held), vk, false);
+		if (drop_in_key && !was_open && st.chat_open)
+			drop();
+		if (act != action::none)
+			stuck_reset(sk);
+		else if (!was_open && !st.chat_open)
+			stuck_on_key_down(sk, vk, eaten, eaten && !cursor, now);
+		if (act == action::to_korean)
+			set_mode(true);
+		else if (act == action::to_english)
+			set_mode(false);
+		in_key = false;
+		if (eaten && !broken)
+			composing += jamo;
+		else if (!eaten && chat_focus && ascii != 0)
+			chat += ascii;
+	}
+	void key_up(unsigned int vk)
+	{
+		const bool was_open = st.chat_open;
+		const action act = on_key_up(st, true, vk, false);
+		stale_on_key(sl, was_open, st.chat_open, false, vk, true);
+		if (act != action::none)
+			stuck_reset(sk);
+		if (act == action::to_english)
+			set_mode(false);
+	}
+	void frame()
+	{
+		now += 1.0 / 60.0;
+		if (stale_on_tick(sl))
+			drop();
+		if (stuck_on_tick(sk, !st.chat_open, now))
+		{
+			// 읽은 값을 믿지 않고 한글→영문으로 실제로 한 번 바꾼다. 조합 중인 글자는 버린다.
+			composing.clear();
+			reads_korean = true;
+			set_mode(false);
+			++forced;
+		}
+	}
+	void tap(unsigned int vk, wchar_t jamo, wchar_t ascii)
+	{
+		key_down(vk, jamo, ascii);
+		frame();
+		key_up(vk);
+		frame();
+	}
+	// 채팅칸에 '안' 을 친다(ㅇㅏㄴ) — 조합 중인 것까지 합쳐 채팅칸에 보이는 글자를 돌려준다.
+	std::wstring type_an()
+	{
+		tap('D', L'ㅇ', 'd');
+		tap('K', L'ㅏ', 'k');
+		tap('S', L'ㄴ', 's');
+		return chat + composing;
+	}
+};
+
+// 정렬 신고: 게임 중에 입력기가 한글인 채로 ㅇㅓ 를 누르고 T 로 채팅을 열면, 빈칸이다가 '1' 을 누를 때 '엇1' 이 됐다.
+static void test_stale_typed_before_chat_is_dropped()
+{
+	for (const bool fixed : { false, true })
+	{
+		fake_game g;
+		g.no_drop = !fixed;
+		g.korean = g.reads_korean = true;
+		g.sk.manual = true;          // 이 시험은 조합 버리기만 본다 — 영문 되돌리기는 꺼 둔다
+		g.tap('D', L'ㅇ', 'd');
+		g.tap('J', L'ㅓ', 'j');
+		g.key_down('T', L'ㅅ', 't'); // 채팅을 연다 — T 도 입력기에 먹힌다
+		g.frame();
+		g.key_up('T');
+		g.frame();
+		g.chat_focus = true;
+		assert(g.chat.empty());      // 채팅칸은 비어 있다
+		g.tap('1', 0, '1');
+		if (fixed)
+			assert(g.chat == L"1");
+		else
+			assert(g.chat == L"ㅇㅓㅅ1"); // 고치기 전: 열기 전에 친 것이 딸려 들어간다(이 흉내가 그 증상을 낸다는 확인)
+	}
+}
+
+// 정렬 신고(처음 시험판): 게임 중에 막 누르다가 T 를 누르면 채팅에 한글이 안 쳐지고 스페이스만 쳐졌다.
+// 채팅 키를 판단하는 자리에서 조합을 버린 탓 — 지금은 프레임 신호에서만 버린다.
+static void test_stale_typing_works_after_mashing_keys()
+{
+	for (const bool first_trial : { true, false })
+	{
+		fake_game g;
+		g.drop_in_key = first_trial;
+		g.korean = g.reads_korean = true;
+		g.sk.manual = true;
+		g.tap('W', L'ㅈ', 'w');
+		g.tap('A', L'ㅁ', 'a');
+		g.tap('D', L'ㅇ', 'd');
+		g.tap('T', L'ㅅ', 't');
+		g.chat_focus = true;
+		const std::wstring shown = g.type_an();
+		g.tap(' ', 0, ' ');
+		if (first_trial)
+			assert(g.chat == L" ");  // 처음 시험판: 한글은 안 쳐지고 스페이스만 쳐진다(이 흉내가 그 증상을 낸다는 확인)
+		else
+			assert(shown == L"ㅇㅏㄴ" && g.chat == L"ㅇㅏㄴ ");
+	}
+}
+
+// 시험판 기록의 다른 한 건: Enter 를 떼기 전에 T 를 다시 누르면(연타) 한글인 채라 T 가 'ㅅ' 으로 조합됐다.
+static void test_stale_enter_then_t_overlap()
+{
+	fake_game g;
+	g.tap('T', 0, 't');
+	g.chat_focus = true;
+	assert(g.korean);
+	g.cursor = true;                 // 채팅 창에는 커서가 보인다
+	g.key_down(kVkReturn, 0, 0);
+	g.chat_focus = false;            // 채팅이 닫혔다 — 커서는 아직 안 사라졌다
+	g.key_down('T', L'ㅅ', 't');     // Enter 를 떼기 전
+	g.key_up(kVkReturn);
+	g.frame();
+	g.key_up('T');
+	g.frame();
+	g.chat_focus = true;
+	g.tap('1', 0, '1');
+	assert(g.chat == L"1");
+	assert(g.korean);                // 새 채팅은 한글 그대로다
+}
+
+// 채팅 키를 누르고 있으면 반복되는 T 도 계속 조합에 들어온다 — 뗄 때까지 버린다. 그사이 이동 키를 떼도 끝나지 않는다.
+static void test_stale_held_chat_key_and_released_move_key()
+{
+	fake_game g;
+	g.korean = g.reads_korean = true;
+	g.sk.manual = true;
+	g.key_down('W', L'ㅈ', 'w');     // 달리는 중
+	g.key_down('T', L'ㅅ', 't');
+	g.frame();
+	g.key_up('W');
+	g.key_down('T', L'ㅅ', 't');     // 누르고 있어 반복
+	g.frame();
+	g.key_down('T', L'ㅅ', 't');
+	g.key_up('T');                   // 마지막 반복 뒤 프레임이 오기 전에 뗐다 — 뗀 뒤 한 번 더 버린다
+	g.frame();
+	g.chat_focus = true;
+	g.tap('1', 0, '1');
+	assert(g.chat == L"1");
+	assert(!stale_running(g.sl));
+}
+
+// 채팅을 연 뒤에 친 글자는 건드리지 않는다. T 를 떼기 전에 다음 글자를 누르는 빠른 입력도, T 를 떼자마자 치는 글자도.
+static void test_stale_keeps_what_is_typed_after_opening()
+{
+	fake_game slow;
+	slow.tap('T', 0, 't');           // 평소: 게임 중엔 영문이라 T 는 먹히지 않는다
+	slow.chat_focus = true;
+	assert(slow.type_an() == L"ㅇㅏㄴ");
+	for (int i = 0; i < 100; ++i)
+		slow.frame();
+	slow.tap('1', 0, '1');
+	assert(slow.chat == L"ㅇㅏㄴ1");
+
+	fake_game fast;
+	fast.key_down('T', 0, 't');
+	fast.key_down('D', L'ㅇ', 'd');  // T 를 떼기 전
+	fast.frame();
+	fast.key_up('T');
+	fast.frame();
+	fast.key_up('D');
+	fast.chat_focus = true;
+	fast.tap('K', L'ㅏ', 'k');
+	assert(fast.composing == L"ㅇㅏ");
+
+	fake_game quick;
+	quick.key_down('T', 0, 't');
+	quick.frame();
+	quick.key_up('T');
+	quick.key_down('D', L'ㅇ', 'd'); // T 를 뗀 뒤 프레임이 오기 전에 눌렀다
+	quick.frame();
+	quick.key_up('D');
+	quick.frame();
+	assert(quick.composing == L"ㅇ");
+}
+
+// 커서가 보이는 창(휴대폰·메뉴)의 입력칸에서 한글을 치다가 누른 ㅅ(T) — 채팅 열기로 보이지만 치던 글자를 지우지 않는다.
+static void test_stale_not_while_cursor_is_showing()
+{
+	fake_game g;
+	g.korean = g.reads_korean = true; // 사용자가 한/영 키로 직접 바꿨다
+	g.cursor = true;
+	g.chat_focus = true;             // 그 창의 입력칸
+	g.tap('A', L'ㅁ', 'a');
+	g.tap('K', L'ㅏ', 'k');
+	g.tap('T', L'ㅅ', 't');
+	for (int i = 0; i < 10; ++i)
+		g.frame();
+	assert(g.composing == L"ㅁㅏㅅ");
+	assert(g.forced == 0);
+}
+
+// 같은 키가 두 번 와도(raw input + WM_KEYDOWN) 결과가 같고, 채팅을 닫으면 끝난다.
+static void test_stale_duplicate_events_and_close()
+{
+	stale s;
+	stale_on_key(s, false, true, true, 'T', false);
+	assert(s.opener == 'T' && !s.released);
+	stale_on_key(s, true, true, false, 'T', false);  // 두 번째 T 누름
+	assert(s.opener == 'T' && !s.released);
+	assert(stale_on_tick(s) && stale_running(s));
+	stale_on_key(s, true, true, false, 'T', true);   // 뗐다
+	stale_on_key(s, true, true, false, 'T', true);   // 두 번째 T 뗌
+	assert(stale_running(s) && s.released);
+	assert(stale_on_tick(s) && !stale_running(s));   // 마지막으로 한 번 버리고 끝
+	assert(!stale_on_tick(s));
+	stale_on_key(s, true, true, false, 'T', false);  // 채팅 중에 치는 ㅅ
+	assert(!stale_running(s));
+	stale s2;
+	stale_on_key(s2, false, true, true, 'T', false);
+	stale_on_key(s2, true, false, false, kVkEscape, false); // 바로 닫았다
+	assert(!stale_running(s2) && !stale_on_tick(s2));
+	stale s3;
+	stale_on_key(s3, false, true, false, 'T', false);       // 커서가 보일 때 열었다
+	assert(!stale_running(s3));
+	stale_on_key(s3, false, false, false, 'W', false);      // 게임 중 이동 키
+	assert(!stale_running(s3));
+}
+
+// 정렬 PC 기록: 다른 프로그램에서 한글로 두고 돌아오면 게임 중인데 이동 키가 계속 입력기에 먹혔다(읽은 값은 영문).
+// 이동 키 하나가 먹히면 다음 프레임에 영문으로 되돌린다 — 그 뒤 키는 안 먹히고, T 로 연 채팅은 비어 있다.
+static void test_stuck_korean_in_game_is_forced_back()
+{
+	fake_game g;
+	g.come_back_in_korean();
+	assert(g.korean);                // 돌아올 때의 영문 요청은 아무 일도 못 했다
+	g.tap('W', L'ㅈ', 'w');
+	assert(!g.korean && g.forced == 1);
+	g.tap('A', L'ㅁ', 'a');
+	g.tap('D', L'ㅇ', 'd');
+	assert(g.composing.empty() && g.forced == 1);
+	g.tap('T', L'ㅅ', 't');
+	g.chat_focus = true;
+	assert(g.korean);                // 채팅은 한글
+	assert(g.type_an() == L"ㅇㅏㄴ");
+	g.tap('1', 0, '1');
+	assert(g.chat == L"ㅇㅏㄴ1");
+}
+
+// 되돌리기를 걸어 둔 사이(다음 프레임 전)에 채팅을 열었으면 되돌리지 않는다 — 채팅은 한글이어야 한다.
+static void test_stuck_not_after_chat_opens()
+{
+	fake_game g;
+	g.come_back_in_korean();
+	g.key_down('W', L'ㅈ', 'w');
+	assert(g.sk.pending);
+	g.key_down('T', L'ㅅ', 't');     // 프레임이 오기 전에 채팅을 열었다
+	g.frame();
+	g.key_up('W');
+	g.key_up('T');
+	g.frame();
+	g.chat_focus = true;
+	assert(g.forced == 0 && g.korean);
+	g.tap('1', 0, '1');
+	assert(g.chat == L"1");          // 열기 전에 눌린 ㅈ·ㅅ 은 버려졌다
+}
+
+// 한/영 키를 직접 눌러 한글로 바꾼 것, 커서가 보이는 창에서 치는 것은 되돌리지 않는다.
+static void test_stuck_respects_manual_toggle_and_cursor()
+{
+	fake_game manual;
+	manual.key_down(kVkHangul, 0, 0); // 사용자가 한/영을 눌렀다
+	manual.korean = manual.reads_korean = true;
+	manual.key_up(kVkHangul);
+	manual.tap('W', L'ㅈ', 'w');
+	manual.tap('A', L'ㅁ', 'a');
+	assert(manual.korean && manual.forced == 0);
+
+	fake_game phone;
+	phone.come_back_in_korean();
+	phone.cursor = true;
+	phone.tap('W', L'ㅈ', 'w');
+	phone.tap('A', L'ㅁ', 'a');
+	assert(phone.korean && phone.forced == 0);
+
+	stuck s;                          // 글자 키가 아닌 것, 안 먹힌 것은 증거가 아니다
+	stuck_on_key_down(s, kVkShift, true, true, 0.0);
+	stuck_on_key_down(s, 'W', false, true, 0.0);
+	assert(!s.pending);
+}
+
+// 되돌리기가 안 먹는 PC 에서 이동 키마다 입력기를 건드리지 않는다 — 1초에 한 번, 3번까지만.
+// 입력기를 우리가 바꾸면(채팅 닫기 등) 처음부터 다시 센다.
+static void test_stuck_gives_up_after_a_few_tries()
+{
+	stuck s;
+	double now = 10.0;
+	int forced = 0;
+	for (int i = 0; i < 600; ++i, now += 1.0 / 60.0) // 10초 동안 프레임마다 이동 키가 먹힌다
+	{
+		stuck_on_key_down(s, 'W', true, true, now);
+		stuck_on_key_down(s, 'W', true, true, now); // 같은 키가 두 번 와도 같다
+		if (stuck_on_tick(s, true, now))
+		{
+			++forced;
+			assert(!stuck_on_tick(s, true, now));
+		}
+	}
+	assert(forced == kStuckTries);
+	stuck_reset(s);
+	stuck_on_key_down(s, 'W', true, true, now);
+	assert(stuck_on_tick(s, true, now));
+}
+
 int main()
 {
+	test_stale_typed_before_chat_is_dropped();
+	test_stale_typing_works_after_mashing_keys();
+	test_stale_enter_then_t_overlap();
+	test_stale_held_chat_key_and_released_move_key();
+	test_stale_keeps_what_is_typed_after_opening();
+	test_stale_not_while_cursor_is_showing();
+	test_stale_duplicate_events_and_close();
+	test_stuck_korean_in_game_is_forced_back();
+	test_stuck_not_after_chat_opens();
+	test_stuck_respects_manual_toggle_and_cursor();
+	test_stuck_gives_up_after_a_few_tries();
 	test_whisper_keeps_korean_on_enter();
 	test_whisper_click_needs_open_chat();
 	test_whisper_click_idempotent();
@@ -366,6 +759,6 @@ int main()
 	test_second_chat_key();
 	test_key_list_and_toggle();
 	test_alt_shift();
-	std::printf("sherbet_ime_test: 19 passed\n");
+	std::printf("sherbet_ime_test: 30 passed\n");
 	return 0;
 }

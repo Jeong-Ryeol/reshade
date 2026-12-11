@@ -10,6 +10,7 @@
 #include <string>
 #include <memory>
 #include <mutex>
+#include "sherbet_ime.hpp" // SHERBET: 한글 키밀림 방지 상태(stale·stuck)
 
 namespace reshade
 {
@@ -323,6 +324,9 @@ namespace reshade
 		std::atomic<bool> _sherbet_ime_whisper_on { false };
 		std::atomic<float> _sherbet_ime_whisper_area[4] = {}; // 귓속말 버튼 자리(화면 비율 x, y, w, h)
 		std::atomic<bool> _sherbet_ime_whisper_active { false }; // 창 스레드가 쓰고 렌더 스레드가 읽는다
+		sherbet::ime::stale _sherbet_ime_stale;                  // 창 스레드 전용 — 채팅을 열기 전에 조합된 글자
+		sherbet::ime::stuck _sherbet_ime_stuck;                  // 창 스레드 전용 — 게임 중인데 입력기가 한글이다
+		std::atomic<bool> _sherbet_ime_tick_wanted { false };    // 창 스레드가 쓰고, 켜져 있는 동안 렌더 스레드가 매 프레임 신호를 보낸다
 		std::atomic<bool> _sherbet_phone_enabled { false };   // SHERBET: 휴대폰 커서 — 켜져 있을 때만 채팅 상태를 따라간다
 		std::atomic<bool> _sherbet_phone_chat_open { false }; // 창 스레드가 쓰고 렌더 스레드가 읽는다(이동 키로 닫을 땐 렌더 스레드도 쓴다)
 		uint64_t _frame_count = 0; // Keep track of frame count to identify windows with a lot of rendering
