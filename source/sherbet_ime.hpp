@@ -229,6 +229,23 @@ namespace sherbet
 				st.alt_shift = true;
 		}
 
+		// Shift·Alt 를 **누를 때** on_key_down 앞에서 부른다. other_down = 상대 키(Shift 면 Alt, Alt 면 Shift)가 지금
+		// 실제로 눌려 있는가 — 호출자가 키보드에서 직접 읽어 준다.
+		// 다른 창에 가 있는 동안 뗀 키는 게임 창이 못 받는다. Alt+Tab 으로 나가면 Alt 가 눌린 채로 남아서, 돌아온 뒤
+		// Shift 를 누를 때마다 Shift+Alt 로 보고 뗄 때 영문으로 바꿨다 — 채팅이 아닌 입력칸(휴대폰)에서 쌍자음을 치면
+		// 그 글자 뒤로 영문이 됐다(구매자 신고 2026-12-13: '즉흥반띵' → '즉흥반ㄸLD'. 게임 안에서 Alt 를 한 번 누르면
+		// 풀려서 될 때도 있고 안 될 때도 있었다).
+		// ⚠️ **새로 누를 때만** 맞춘다(우리가 그 키를 안 눌린 것으로 알고 있을 때). 누르고 있어 반복되는 동안에도 맞추면,
+		//    Shift 로 달리며 Alt 를 짧게 눌렀다 뗀 직후의 Shift 반복이 '방금 뗀 Alt' 를 먼저 지워 버려 영문 전환을 놓친다
+		//    (읽는 값은 지금의 키보드고, 뗐다는 메시지는 아직 줄 서 있다).
+		inline void resync_modifier(state &st, unsigned int vk, bool other_down)
+		{
+			if (vk == kVkShift && !st.shift_down)
+				st.alt_down = other_down;
+			else if (vk == kVkMenu && !st.alt_down)
+				st.shift_down = other_down;
+		}
+
 		// 이 키가 채팅을 여는 키인가.
 		inline bool is_chat_key(unsigned int vk, const chat_keys &keys)
 		{

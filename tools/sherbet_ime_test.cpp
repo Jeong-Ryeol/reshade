@@ -229,6 +229,74 @@ static void test_alt_shift()
 	assert(!menu.shift_down && !menu.alt_down && !menu.alt_shift);
 }
 
+// 창 스레드가 하는 그대로: Shift·Alt 를 누를 때 상대 키의 실제 상태로 먼저 맞추고 판단한다.
+static action down_real(state &st, unsigned int vk, bool other_really_down)
+{
+	resync_modifier(st, vk, other_really_down);
+	return down(st, vk);
+}
+// 쌍자음 하나(Shift 누름 → 글자 → Shift 뗌). Shift 를 뗄 때의 판단을 돌려준다. Alt 는 실제로 안 눌려 있다.
+static action type_double_consonant(state &st)
+{
+	assert(down_real(st, kVkShift, false) == action::none);
+	assert(down(st, 'E') == action::none && up(st, 'E') == action::none);
+	return up(st, kVkShift);
+}
+
+// Alt+Tab 으로 나가면 Alt 를 뗀 것을 못 받는다. 돌아와서 채팅이 아닌 입력칸(휴대폰)에 쌍자음을 쳐도 영문으로 안 바꾼다
+// (구매자 신고: '즉흥반띵' 이 '즉흥반ㄸLD' 로 — Shift 를 뗄 때마다 영문이 됐다).
+static void test_alt_left_down_by_alt_tab()
+{
+	state st;
+	assert(down_real(st, kVkMenu, false) == action::none); // Alt 누름 — 뗌은 다른 창이 가져간다
+	st.chat_open = false; st.english_on_release = false;   // 게임으로 돌아옴(창 스레드가 지우는 것. Shift·Alt 는 안 지운다)
+	assert(st.alt_down);
+	assert(down(st, kVkHangul) == action::none && up(st, kVkHangul) == action::none);
+	for (unsigned int vk : { 'W', 'M', 'R', 'G', 'M', 'D', 'Q', 'K', 'S' }) // 즉흥반
+		assert(down(st, vk) == action::none && up(st, vk) == action::none);
+	assert(type_double_consonant(st) == action::none);
+	assert(!st.alt_down && !st.alt_shift);
+	assert(type_double_consonant(st) == action::none);
+
+	// 고치기 전 동작(맞추지 않으면): Shift 를 뗄 때마다 영문 — 이 테스트가 잡으려는 것
+	state old;
+	assert(down(old, kVkMenu) == action::none);
+	assert(down(old, kVkShift) == action::none && up(old, kVkShift) == action::to_english);
+	assert(down(old, kVkShift) == action::none && up(old, kVkShift) == action::to_english);
+}
+
+// 반대쪽: Shift 를 뗀 것을 못 받았다(Win+Shift+S 로 화면을 자르면 그 창이 가져간다). 그 뒤 Alt 만 눌러도(휴대폰 커서)
+// Shift+Alt 로 보지 않는다.
+static void test_shift_left_down_by_other_window()
+{
+	state st;
+	assert(down_real(st, kVkShift, false) == action::none);
+	assert(st.shift_down);
+	assert(down_real(st, kVkMenu, false) == action::none);
+	assert(!st.shift_down && !st.alt_shift);
+	assert(up(st, kVkMenu) == action::none);
+}
+
+// 진짜 Shift+Alt 는 그대로 영문으로 돌린다. Shift 로 달리며(키 반복) Alt 를 짧게 눌렀다 뗀 직후의 Shift 반복은
+// 'Alt 가 이미 떼어져 있다' 고 읽히지만, 반복에서는 맞추지 않으므로 Alt 를 뗀 메시지가 올 때 영문으로 바뀐다.
+static void test_real_alt_shift_survives_resync()
+{
+	state st;
+	assert(down_real(st, kVkShift, false) == action::none);
+	assert(down_real(st, kVkMenu, true) == action::none);
+	assert(st.alt_shift);
+	assert(down_real(st, kVkShift, false) == action::none); // Shift 반복 — Alt 는 방금 뗐고 메시지는 아직 안 왔다
+	assert(st.alt_down && st.alt_shift);
+	assert(up(st, kVkMenu) == action::to_english);
+	assert(up(st, kVkShift) == action::none);
+
+	state rev; // 반대 순서(Alt 먼저)
+	assert(down_real(rev, kVkMenu, false) == action::none);
+	assert(down_real(rev, kVkShift, true) == action::none);
+	assert(up(rev, kVkShift) == action::to_english);
+	assert(up(rev, kVkMenu) == action::none);
+}
+
 static action click(state &st, bool in_area, bool blocking = false, bool enabled = true)
 {
 	return on_click(st, enabled, true, in_area, blocking);
@@ -759,6 +827,9 @@ int main()
 	test_second_chat_key();
 	test_key_list_and_toggle();
 	test_alt_shift();
-	std::printf("sherbet_ime_test: 30 passed\n");
+	test_alt_left_down_by_alt_tab();
+	test_shift_left_down_by_other_window();
+	test_real_alt_shift_survives_resync();
+	std::printf("sherbet_ime_test: 33 passed\n");
 	return 0;
 }

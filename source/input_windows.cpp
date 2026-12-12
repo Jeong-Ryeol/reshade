@@ -248,6 +248,15 @@ static bool sherbet_cursor_hidden()
 	return GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) == 0;
 }
 
+// SHERBET: 그 키가 지금 실제로 눌려 있는가(sherbet_ime.hpp 의 resync_modifier 가 쓴다). 메시지로 따라간 상태는 다른 창에
+// 가 있는 동안 뗀 키를 놓친다. 리쉐이드가 걸어 둔 훅을 거치지 않고 원래 함수를 부른다 — 훅은 우리 메뉴가 입력을 막는
+// 동안 '안 눌림' 이라고 답한다.
+static bool sherbet_key_really_down(int vk)
+{
+	static const auto GetAsyncKeyState_trampoline = reshade::hooks::is_hooked(GetAsyncKeyState) ? reshade::hooks::call(HookGetAsyncKeyState, GetAsyncKeyState) : GetAsyncKeyState;
+	return (GetAsyncKeyState_trampoline(vk) & 0x8000) != 0;
+}
+
 // SHERBET: 한글 확정 글자가 메시지 큐를 안 거치고 창 프로시저로 **바로 전달**되는 경우를 잡는다.
 // 실측(테스트 창으로 오버레이가 키보드를 잡은 상태 흉내): 글자를 이어 치다 확정되면 WM_IME_COMPOSITION(결과)이
 // 큐로 오지만, **스페이스·Enter 로 확정**하면 SendMessage 로 창 프로시저에 바로 간다. 보통은 DefWindowProc 가
@@ -439,6 +448,9 @@ bool reshade::input::handle_window_message(const void *message_data)
 		sherbet::ime::state st { input->_sherbet_ime_chat_open, input->_sherbet_ime_english_on_release,
 			input->_sherbet_ime_shift_down, input->_sherbet_ime_alt_down, input->_sherbet_ime_alt_shift,
 			input->_sherbet_ime_whisper && input->_sherbet_ime_whisper_on.load(std::memory_order_relaxed) };
+		// Shift·Alt 를 누를 때 상대 키가 실제로 눌려 있는지 다시 본다 — Alt+Tab 으로 나갔다 오면 Alt 가 눌린 채로 남는다.
+		if (!key_up && (vk == VK_SHIFT || vk == VK_MENU))
+			sherbet::ime::resync_modifier(st, vk, sherbet_key_really_down(vk == VK_SHIFT ? VK_MENU : VK_SHIFT));
 		const sherbet::ime::action act = key_up
 			? sherbet::ime::on_key_up(st, true, vk, blocking)
 			: sherbet::ime::on_key_down(st, true, input->_sherbet_ime_korean_on_chat.load(std::memory_order_relaxed), chat_keys, vk, blocking,
