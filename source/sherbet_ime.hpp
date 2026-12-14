@@ -122,7 +122,12 @@ namespace sherbet
 		//    ㅅ(T)을 채팅 열기로 잘못 보면 치던 글자를 지워 버린다.
 		//    - 마우스 커서가 숨겨져 있다 = 게임 중이다.
 		//    - Enter·Esc 를 아직 안 뗐다 = 방금 채팅을 닫고 바로 다시 여는 연타다. 닫힌 채팅의 커서가 아직 보일 수 있어 따로 본다.
-		inline bool stale_in_game(bool cursor_hidden, bool closing_key_held) { return cursor_hidden || closing_key_held; }
+		//    - 한/영 키를 직접 눌러 둔 뒤다(manual = 아래 stuck 의 manual) = 게임 중이 아니라 어딘가에 글을 치는 중이다.
+		//      **커서 없이 치는 입력칸**이 있다 — 휴대폰 호출 사유 칸에서 한/영을 누르고 '있어요' 를 치면 ㅆ(Shift+T)에서
+		//      '있' 이 통째로 사라졌고, Enter 로 보낸 뒤 다시 쳐도 마찬가지였다(구매자 신고 2026-12-14).
+		//      우리가 입력기를 바꾸면(채팅 열기·닫기) manual 은 지워지므로 그 뒤 채팅은 평소대로 버린다.
+		//      대가: 게임 중에 한/영을 직접 누르고 이동하다 T 로 채팅을 열면 그 한 번은 열기 전 글자가 딸려 들어간다.
+		inline bool stale_in_game(bool cursor_hidden, bool closing_key_held, bool manual) { return !manual && (cursor_hidden || closing_key_held); }
 		struct stale
 		{
 			unsigned int opener = 0; // 채팅을 연 키. 0 = 안 하는 중

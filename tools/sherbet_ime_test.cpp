@@ -478,13 +478,13 @@ struct fake_game
 	void key_down(unsigned int vk, wchar_t jamo, wchar_t ascii)
 	{
 		const bool eaten = korean && jamo != 0;
-		if (!eaten && !composing.empty())
+		if (!eaten && !composing.empty() && vk != kVkShift) // Shift 만 누르는 것은 조합을 확정하지 않는다(쌍자음)
 			commit();
 		const bool was_open = st.chat_open;
 		const bool closing_key_held = st.english_on_release;
 		const action act = on_key_down(st, true, true, 'T', vk, false, false);
 		in_key = eaten;
-		stale_on_key(sl, was_open, st.chat_open, !was_open && st.chat_open && stale_in_game(!cursor, closing_key_held), vk, false);
+		stale_on_key(sl, was_open, st.chat_open, !was_open && st.chat_open && stale_in_game(!cursor, closing_key_held, sk.manual), vk, false);
 		if (drop_in_key && !was_open && st.chat_open)
 			drop();
 		if (act != action::none)
@@ -550,7 +550,7 @@ static void test_stale_typed_before_chat_is_dropped()
 		fake_game g;
 		g.no_drop = !fixed;
 		g.korean = g.reads_korean = true;
-		g.sk.manual = true;          // 이 시험은 조합 버리기만 본다 — 영문 되돌리기는 꺼 둔다
+		g.sk.tries = kStuckTries;   // 이 시험은 조합 버리기만 본다 — 영문 되돌리기는 포기한 뒤로 둔다
 		g.tap('D', L'ㅇ', 'd');
 		g.tap('J', L'ㅓ', 'j');
 		g.key_down('T', L'ㅅ', 't'); // 채팅을 연다 — T 도 입력기에 먹힌다
@@ -576,7 +576,7 @@ static void test_stale_typing_works_after_mashing_keys()
 		fake_game g;
 		g.drop_in_key = first_trial;
 		g.korean = g.reads_korean = true;
-		g.sk.manual = true;
+		g.sk.tries = kStuckTries;
 		g.tap('W', L'ㅈ', 'w');
 		g.tap('A', L'ㅁ', 'a');
 		g.tap('D', L'ㅇ', 'd');
@@ -617,7 +617,7 @@ static void test_stale_held_chat_key_and_released_move_key()
 {
 	fake_game g;
 	g.korean = g.reads_korean = true;
-	g.sk.manual = true;
+	g.sk.tries = kStuckTries;
 	g.key_down('W', L'ㅈ', 'w');     // 달리는 중
 	g.key_down('T', L'ㅅ', 't');
 	g.frame();
@@ -681,6 +681,71 @@ static void test_stale_not_while_cursor_is_showing()
 		g.frame();
 	assert(g.composing == L"ㅁㅏㅅ");
 	assert(g.forced == 0);
+}
+
+// 구매자 신고(2026-12-14): 커서 없이 치는 입력칸(휴대폰 호출 사유)에서 한/영을 누르고 '있어요' 를 치면 '있' 이 사라졌다 —
+// 닫힌 뒤 처음 누른 ㅆ(Shift+T)을 채팅 열기로 보고 치던 글자를 버렸다. Enter 로 보내고 다시 쳐도 마찬가지였다.
+static void test_stale_keeps_typing_after_manual_korean()
+{
+	assert(stale_in_game(true, false, false) && stale_in_game(false, true, false) && !stale_in_game(false, false, false));
+	assert(!stale_in_game(true, false, true) && !stale_in_game(false, true, true));
+
+	fake_game g;
+	g.chat_focus = true;                 // 휴대폰 입력칸 — 커서는 안 보인다
+	for (int round = 0; round < 2; ++round)
+	{
+		g.tap(kVkHangul, 0, 0);          // 한/영을 눌러 한글로
+		g.korean = g.reads_korean = true;
+		assert(g.sk.manual);
+		g.tap('D', L'ㅇ', 'd');
+		g.tap('L', L'ㅣ', 'l');
+		g.key_down(kVkShift, 0, 0);
+		g.key_down('T', L'ㅆ', 'T');
+		for (int i = 0; i < 10; ++i)
+			g.frame();                   // 누르고 있는 동안
+		g.key_up('T');
+		g.frame();
+		g.key_up(kVkShift);
+		g.frame();
+		g.tap('D', L'ㅇ', 'd');
+		g.tap('J', L'ㅓ', 'j');
+		assert(g.composing == L"ㅇㅣㅆㅇㅓ");
+		assert(g.forced == 0 && !stale_running(g.sl));
+		g.key_down(kVkReturn, 0, 0);     // 보냈다
+		g.key_up(kVkReturn);
+		assert(!g.korean);               // 영문으로 돌아간다 — 다음엔 다시 한/영을 누르고 친다
+	}
+	assert(g.chat == L"ㅇㅣㅆㅇㅓㅇㅣㅆㅇㅓ");
+}
+
+// 대가: 게임 중에 한/영을 직접 누르고 이동하다 T 로 채팅을 열면 그 한 번은 열기 전 글자가 딸려 들어간다.
+// 채팅을 열면 '직접 눌렀다' 는 지워진다 — 그 뒤에 또 한글로 남으면 다시 평소대로 버린다.
+static void test_stale_manual_korean_in_game_is_one_time()
+{
+	fake_game g;
+	g.tap(kVkHangul, 0, 0);
+	g.korean = g.reads_korean = true;
+	g.tap('D', L'ㅇ', 'd');
+	g.tap('J', L'ㅓ', 'j');
+	g.tap('T', L'ㅅ', 't');
+	g.chat_focus = true;
+	g.tap('1', 0, '1');
+	assert(g.chat == L"ㅇㅓㅅ1");
+	assert(!g.sk.manual);
+	g.key_down(kVkReturn, 0, 0);
+	g.chat_focus = false;
+	g.key_up(kVkReturn);
+	assert(!g.korean);
+	g.chat.clear();
+
+	g.korean = g.reads_korean = true;    // 다시 한글로 남았다(되돌리기를 포기한 PC)
+	g.sk.tries = kStuckTries;
+	g.tap('D', L'ㅇ', 'd');
+	g.tap('J', L'ㅓ', 'j');
+	g.tap('T', L'ㅅ', 't');
+	g.chat_focus = true;
+	g.tap('1', 0, '1');
+	assert(g.chat == L"1");
 }
 
 // 같은 키가 두 번 와도(raw input + WM_KEYDOWN) 결과가 같고, 채팅을 닫으면 끝난다.
@@ -803,6 +868,8 @@ int main()
 	test_stale_held_chat_key_and_released_move_key();
 	test_stale_keeps_what_is_typed_after_opening();
 	test_stale_not_while_cursor_is_showing();
+	test_stale_keeps_typing_after_manual_korean();
+	test_stale_manual_korean_in_game_is_one_time();
 	test_stale_duplicate_events_and_close();
 	test_stuck_korean_in_game_is_forced_back();
 	test_stuck_not_after_chat_opens();
@@ -830,6 +897,6 @@ int main()
 	test_alt_left_down_by_alt_tab();
 	test_shift_left_down_by_other_window();
 	test_real_alt_shift_survives_resync();
-	std::printf("sherbet_ime_test: 33 passed\n");
+	std::printf("sherbet_ime_test: 35 passed\n");
 	return 0;
 }

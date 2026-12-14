@@ -466,7 +466,9 @@ bool reshade::input::handle_window_message(const void *message_data)
 			// 채팅을 게임 중에 막 열었으면 그 전에 조합된 글자를 버리기 시작한다(sherbet_ime.hpp 의 stale).
 			// ⚠️ 여기서는 상태만 바꾼다. 버리는 것은 아래 프레임 신호에서 한다 — 입력기가 먹은 키를 판단하는 이 자리에서
 			//    버리면 입력기가 망가진다.
-			const bool gameplay = !was_chat_open && st.chat_open && sherbet::ime::stale_in_game(sherbet_cursor_hidden(), was_closing_key_held);
+			// 한/영을 직접 눌러 둔 뒤면(커서 없이 치는 휴대폰 입력칸) 안 버린다 — 아래 stuck_reset 이 지우기 전의 값을 본다.
+			const bool gameplay = !was_chat_open && st.chat_open &&
+				sherbet::ime::stale_in_game(sherbet_cursor_hidden(), was_closing_key_held, input->_sherbet_ime_stuck.manual);
 			sherbet::ime::stale_on_key(input->_sherbet_ime_stale, was_chat_open, st.chat_open, gameplay, vk, key_up);
 			// 게임 중인데 입력기가 한글이다(sherbet_ime.hpp 의 stuck) — 게임 중에 누른 글자 키가 입력기에 먹혔으면
 			// 다음 프레임 신호에서 영문으로 되돌린다. 입력기를 우리가 바꾸는 키면 처음부터 다시 센다.
